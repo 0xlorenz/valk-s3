@@ -2,6 +2,10 @@ vc ?= valk
 
 test:
 	$(vc) build ./tests --test --run
+test-unit:
+	$(vc) build ./tests --test --run --filter "Signing:"
+	$(vc) build ./tests --test --run --filter "Unit:"
+	$(vc) build ./tests --test --run --filter "Scripted:"
 lint:
 	$(vc) build ./src --lint --deny-warnings
 example:
@@ -16,4 +20,4 @@ server:
 server-down:
 	./tests/server.sh down
 
-.PHONY: test lint example bench docs server server-down
+.PHONY: test test-unit lint example bench docs server server-down

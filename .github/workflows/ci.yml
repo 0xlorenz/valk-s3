@@ -31,11 +31,17 @@ jobs:
       - name: Install valk
         run: vman use "$VALK_VERSION"
 
+      - name: Lint sources
+        run: make lint
+
       - name: Start the MinIO server
         run: ./tests/server.sh up
 
       - name: Run the tests
         run: make test
+
+      - name: Run the example
+        run: make example
 
       - name: Check that the api docs match the source
         run: |

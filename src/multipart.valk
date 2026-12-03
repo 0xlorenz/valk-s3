@@ -1,79 +1,336 @@
 use valk.io
 use valk.mem
+use valk.url
 
-// What one part upload ended with
+// What one concurrent part upload/copy ended with
 class PartResult {
     number: uint
-    etag: String ("")
+    part: ?CompletedPart (null)
     err: ?Error (null)
 }
 
+/// Push-based streaming uploader; implements `io.Writer` and `io.Closer`.
+///
+/// Created by `Client.open_writer`. Writes up to `Config.part_size` bytes stay buffered and
+/// go up in a single `PUT` if `finish()` is called early; larger streams automatically start
+/// a multipart upload and send parts concurrently up to `Config.upload_concurrency`.
+///
+/// ```valk
+/// let w = client.open_writer("my-bucket", "out.bin") ! panic(E.message)
+/// defer w.abort() _
+/// w.write(chunk1) ! panic("write failed")
+/// w.write(chunk2) ! panic("write failed")
+/// let etag = w.finish() ! panic(E.message)
+/// ```
++ class MultipartWriter is io.Writer, io.Closer {
+    - client: Client
+    - bucket: String
+    - key: String
+    - options: ?PutOptions (null)
+    - part_size: uint
+    - concurrency: uint
+    - upload_id: String ("")
+    - buf: ByteBuffer (.new(0))
+    - tasks: Array[co(PartResult)] (.{})
+    - parts: Array[CompletedPart] (.{})
+    - part_number: uint (0)
+    - finished: bool (false)
+    - aborted: bool (false)
+    - failed: bool (false)
+    /// ETag of the uploaded object once `finish()` or `close()` succeeds.
+    ~ etag: String ("")
+    /// Total bytes accepted by `write()`.
+    ~ bytes_written: uint (0)
+    /// The underlying `s3.Error` if `write()` or `close()` threw an `io.IoError`.
+    ~ last_error: ?Error (null)
+
+    /// Appends `data` to the upload stream and returns `data.length`.
+    ///
+    /// Automatically initiates a multipart upload and flushes full parts once `Config.part_size`
+    /// bytes have accumulated. Stores the underlying `s3.Error` in `last_error` on failure.
+    + fn write(data: local &[u8]) uint !io.IoError {
+        if this.finished || this.aborted || this.failed : throw .closed
+        if data.length == 0 : return 0
+
+        let remaining = data
+        while remaining.length > 0 {
+            if this.buf.size == 0 {
+                let init_cap = remaining.length < this.part_size ? remaining.length : this.part_size
+                if init_cap < 64 * 1024 : init_cap = 64 * 1024
+                if init_cap > this.part_size : init_cap = this.part_size
+                this.buf = ByteBuffer.new(init_cap)
+            }
+            let space = this.part_size - this.buf.length
+            let take = remaining.length < space ? remaining.length : space
+            this.buf.write(remaining.view(0, take))
+            this.bytes_written += take
+            remaining = remaining.view(take, remaining.length - take)
+
+            if this.buf.length >= this.part_size {
+                this.flush_part() ! {
+                    this.last_error = E
+                    this.failed = true
+                    this.cleanup_on_failure()
+                    throw .write
+                }
+            }
+        }
+        return data.length
+    }
+
+    /// Commits the upload (flushing any remaining buffered bytes) and returns the object's ETag.
+    ///
+    /// Aborts the multipart upload automatically if any part or completion fails.
+    + fn finish() String !Error {
+        if this.finished : return this.etag
+        if this.aborted : throw .invalid("The upload was aborted")
+        if this.failed {
+            let err = this.last_error
+            if isset(err) : throw err
+            throw .io("The upload failed")
+        }
+
+        // Small upload that never exceeded part_size: send in a single PUT
+        if this.upload_id.length == 0 {
+            let body = this.buf.into_string()
+            this.buf = ByteBuffer.new(0)
+            let etag = this.client.put_single(this.bucket, this.key, body, this.options, "") ! {
+                this.last_error = E
+                this.failed = true
+                throw E
+            }
+            this.etag = etag
+            this.finished = true
+            return etag
+        }
+
+        if this.buf.length > 0 {
+            this.flush_part() ! {
+                this.last_error = E
+                this.failed = true
+                this.cleanup_on_failure()
+                throw E
+            }
+        }
+
+        let failure: ?PartResult = null
+        each this.tasks as task {
+            let result = await task
+            if isset(result.err) && !isset(failure) {
+                failure = result
+            } else {
+                let p = result.part
+                if isset(p) : this.parts.append(p)
+            }
+        }
+        this.tasks.clear()
+        if isset(failure) {
+            this.failed = true
+            this.client.abort_multipart_upload(this.bucket, this.key, this.upload_id) _
+            throw_part(failure)
+        }
+
+        let etag = this.client.complete_multipart_upload(this.bucket, this.key, this.upload_id, this.parts, this.options) ! {
+            this.last_error = E
+            this.failed = true
+            this.client.abort_multipart_upload(this.bucket, this.key, this.upload_id) _
+            throw E
+        }
+        this.etag = etag
+        this.finished = true
+        return etag
+    }
+
+    /// Cancels an unfinished upload and removes any uploaded parts from the server.
+    ///
+    /// Safe to call in `defer w.abort() _`: does nothing after `finish()` or an earlier `abort()`.
+    + fn abort() !Error {
+        if this.finished || this.aborted : return
+        this.aborted = true
+        this.buf.release_storage()
+        each this.tasks as task : await task
+        this.tasks.clear()
+        if this.upload_id.length > 0 {
+            this.client.abort_multipart_upload(this.bucket, this.key, this.upload_id) !>
+        }
+    }
+
+    /// Implements `io.Closer`. Commits the upload via `finish()` when still open, or aborts if a
+    /// previous write failed. Does nothing after `finish()` or `abort()`.
+    + fn close() !io.IoError {
+        if this.finished || this.aborted : return
+        if this.failed {
+            this.abort() _
+            throw .write
+        }
+        this.finish() ! {
+            this.last_error = E
+            throw .write
+        }
+    }
+
+    - fn flush_part() !Error {
+        if this.upload_id.length == 0 {
+            this.upload_id = this.client.create_multipart_upload_internal(this.bucket, this.key, this.options, "") !>
+        }
+        this.part_number++
+        if this.part_number > MAX_PARTS {
+            throw .invalid("More than 10000 parts; raise Config.part_size")
+        }
+        let part_data = this.buf.into_string()
+        this.buf = ByteBuffer.new(0)
+        this.tasks.append(co this.client.upload_part_task(this.bucket, this.key, this.upload_id, this.part_number, part_data, this.options))
+        if this.tasks.length >= this.concurrency {
+            let task = this.tasks.pop_first() ! return
+            let result = await task
+            if isset(result.err) : throw_part(result)
+            let p = result.part
+            if isset(p) : this.parts.append(p)
+        }
+    }
+
+    - fn cleanup_on_failure() {
+        this.buf.release_storage()
+        each this.tasks as task : await task
+        this.tasks.clear()
+        if this.upload_id.length > 0 {
+            this.client.abort_multipart_upload(this.bucket, this.key, this.upload_id) _
+        }
+    }
+}
+
 extend Client {
-    // A multipart upload of everything `reader` gives
-    fn put_parts(bucket: String, key: String, reader: io.Reader, options: ?PutOptions, guessed_type: String, part_size: uint) String !Error {
+    /// Opens a push-based streaming uploader (`io.Writer`, `io.Closer`) for the object `key`.
+    ///
+    /// Call `writer.finish()` to commit and retrieve the ETag, and `defer writer.abort() _` to
+    /// clean up any uploaded parts on early error.
+    + fn open_writer(bucket: String, key: String, options: ?PutOptions (null)) MultipartWriter !Error {
+        check_names(bucket, key) !>
+        let concurrency = this.config.upload_concurrency > 0 ? this.config.upload_concurrency : 1
+        return MultipartWriter {
+            client: this
+            bucket: bucket
+            key: key
+            options: options
+            part_size: this.config.part_size
+            concurrency: concurrency
+        }
+    }
+
+    /// Starts an explicit multipart upload for `key` and returns its `upload_id`.
+    ///
+    /// Follow with `upload_part` (or `upload_part_copy`), then `complete_multipart_upload` or
+    /// `abort_multipart_upload`.
+    + fn create_multipart_upload(bucket: String, key: String, options: ?PutOptions (null)) String !Error {
+        check_names(bucket, key) !>
+        return this.create_multipart_upload_internal(bucket, key, options, "") !>
+    }
+
+    fn create_multipart_upload_internal(bucket: String, key: String, options: ?PutOptions, guessed_type: String) String !Error {
         let req = Request { method: "POST", bucket: bucket, key: key, query: Map[String]{ "uploads" => "" } }
-        put_headers(req.headers, options, guessed_type)
+        put_headers(req.headers, options, guessed_type, false)
+        if isset(options) && options.checksum != ChecksumAlgorithm.none {
+            req.headers.set("x-amz-checksum-algorithm", checksum_algorithm_name(options.checksum))
+        }
         let res = this.call(req) !>
         let root = parse_xml(res.body) !>
         let upload_id = root.text_of("UploadId")
         if upload_id.length == 0 : throw .protocol("The server started a multipart upload without an upload id")
-        return this.send_parts(bucket, key, upload_id, reader, part_size) ! {
-            this.abort_upload(bucket, key, upload_id) _
-            throw E
+        return upload_id
+    }
+
+    /// Uploads one part (`part_number` in `1 ..= 10000`) of an explicit multipart upload and
+    /// returns the `CompletedPart` to pass to `complete_multipart_upload`.
+    + fn upload_part(bucket: String, key: String, upload_id: String, part_number: uint, data: local &[u8], options: ?PutOptions (null)) CompletedPart !Error {
+        check_names(bucket, key) !>
+        check_part_args(upload_id, part_number) !>
+        let body = data.length == 0 ? "" : data.to_string()
+        return this.upload_part_string(bucket, key, upload_id, part_number, body, options) !>
+    }
+
+    /// Copies a byte range (or whole object) from `from_bucket`/`from_key` into one part
+    /// (`part_number` in `1 ..= 10000`) of an in-progress multipart upload (`UploadPartCopy`).
+    + fn upload_part_copy(from_bucket: String, from_key: String, bucket: String, key: String, upload_id: String, part_number: uint, options: ?CopyPartOptions (null)) CompletedPart !Error {
+        check_names(from_bucket, from_key) !>
+        check_names(bucket, key) !>
+        check_part_args(upload_id, part_number) !>
+        let query = Map[String]{ "partNumber" => part_number.to_string(), "uploadId" => upload_id }
+        let req = Request { method: "PUT", bucket: bucket, key: key, query: query }
+        let src_ver = isset(options) ? options.source_version_id : ""
+        req.headers.set("x-amz-copy-source", copy_source_header(from_bucket, from_key, src_ver))
+        if isset(options) {
+            if options.offset > 0 || options.length > 0 {
+                if options.length == 0 : throw .invalid("CopyPartOptions.length must be > 0 when offset is set")
+                let end = options.offset.checked_add(options.length - 1) ! throw .invalid("The copy source byte range overflows")
+                req.headers.set("x-amz-copy-source-range", "bytes=" + options.offset + "-" + end)
+            }
+            if options.source_if_match.length > 0 : req.headers.set("x-amz-copy-source-if-match", options.source_if_match)
+            if options.source_if_none_match.length > 0 : req.headers.set("x-amz-copy-source-if-none-match", options.source_if_none_match)
+            if options.source_if_modified_since.length > 0 : req.headers.set("x-amz-copy-source-if-modified-since", options.source_if_modified_since)
+            if options.source_if_unmodified_since.length > 0 : req.headers.set("x-amz-copy-source-if-unmodified-since", options.source_if_unmodified_since)
+        }
+        let res = this.call(req) !>
+        let root = parse_xml(res.body) !>
+        if root.name == "Error" : throw_s3(root.text_of("Code"), root.text_of("Message"), res.status, root.text_of("RequestId"), req)
+        return CompletedPart {
+            part_number: part_number
+            etag: unquote(root.text_of("ETag"))
         }
     }
 
-    fn send_parts(bucket: String, key: String, upload_id: String, reader: io.Reader, part_size: uint) String !Error {
-        let concurrency = this.config.upload_concurrency > 0 ? this.config.upload_concurrency : 1
-        let tasks = Array[co(PartResult)]{}
-        let etags = Array[String]{}
-        let failure: ?PartResult = null
-        let read_failed = false
-        let number: uint = 0
-        while true {
-            let data = read_full(reader, part_size) ! {
-                read_failed = true
-                break
-            }
-            if data.length == 0 && number > 0 : break
-            number++
-            if number > 10000 {
-                failure = PartResult { number: number, err: .invalid("More than 10000 parts; raise Config.part_size") }
-                break
-            }
-            tasks.append(co this.upload_part(bucket, key, upload_id, number, data))
-            if tasks.length >= concurrency {
-                let task = tasks.pop_first() ! break
-                let result = await task
-                if isset(result.err) {
-                    failure = result
-                    break
-                }
-                etags.append(result.etag)
-            }
-            if data.length < part_size : break
-        }
-        // Every started part is awaited, also after a failure
-        each tasks as task {
-            let result = await task
-            if isset(result.err) && !isset(failure) : failure = result
-            etags.append(result.etag)
-        }
-        if isset(failure) : throw_part(failure)
-        if read_failed : throw .io("Reading the data to upload failed")
+    /// Finishes an explicit multipart upload by assembling `parts` (automatically sorted by
+    /// `part_number`) and returns the resulting object's ETag.
+    + fn complete_multipart_upload(bucket: String, key: String, upload_id: String, parts: Array[CompletedPart], options: ?PutOptions (null)) String !Error {
+        check_names(bucket, key) !>
+        if upload_id.length == 0 : throw .invalid("The upload id is empty")
+        if parts.length == 0 : throw .invalid("At least one part is required to complete a multipart upload")
+        if parts.length > MAX_PARTS : throw .invalid("Too many parts (at most 10000)")
 
-        let body = ByteBuffer.new(etags.length * 80 + 64)
+        let ordered = Array[CompletedPart]{}
+        each parts as p {
+            if p.part_number == 0 || p.part_number > MAX_PARTS : throw .invalid("Part number must be between 1 and 10000")
+            if p.etag.length == 0 : throw .invalid("Part %{p.part_number} has an empty ETag")
+            ordered.append(p)
+        }
+        ordered.sort(fn(a: CompletedPart, b: CompletedPart) bool { return a.part_number > b.part_number })
+        let prev_num: uint = 0
+        each ordered as p {
+            if p.part_number == prev_num : throw .invalid("Duplicate part number %{p.part_number}")
+            prev_num = p.part_number
+        }
+
+        let body = ByteBuffer.new(ordered.length * 96 + 64)
         body.write("<CompleteMultipartUpload>")
-        each etags as etag, i {
+        each ordered as p {
             body.write("<Part><PartNumber>")
-            body.write_uint_ascii(i + 1)
+            body.write_uint_ascii(p.part_number)
             body.write("</PartNumber><ETag>")
-            xml_escape(body, etag)
-            body.write("</ETag></Part>")
+            xml_escape(body, p.etag)
+            body.write("</ETag>")
+            if p.checksum_crc32.length > 0 {
+                body.write("<ChecksumCRC32>")
+                xml_escape(body, p.checksum_crc32)
+                body.write("</ChecksumCRC32>")
+            }
+            if p.checksum_crc32c.length > 0 {
+                body.write("<ChecksumCRC32C>")
+                xml_escape(body, p.checksum_crc32c)
+                body.write("</ChecksumCRC32C>")
+            }
+            if p.checksum_sha256.length > 0 {
+                body.write("<ChecksumSHA256>")
+                xml_escape(body, p.checksum_sha256)
+                body.write("</ChecksumSHA256>")
+            }
+            body.write("</Part>")
         }
         body.write("</CompleteMultipartUpload>")
-        let req = Request { method: "POST", bucket: bucket, key: key, query: Map[String]{ "uploadId" => upload_id }, body: body.to_string() }
+        let req = Request { method: "POST", bucket: bucket, key: key, query: Map[String]{ "uploadId" => upload_id }, body: body.into_string() }
         req.headers.set("content-type", "application/xml")
+        if isset(options) {
+            if options.if_match.length > 0 : req.headers.set("if-match", options.if_match)
+            if options.if_none_match.length > 0 : req.headers.set("if-none-match", options.if_none_match)
+        }
         let res = this.call(req) !>
         // Completing can fail after the 200 status went out
         let root = parse_xml(res.body) !>
@@ -81,17 +338,375 @@ extend Client {
         return unquote(root.text_of("ETag"))
     }
 
-    fn upload_part(bucket: String, key: String, upload_id: String, number: uint, data: String) PartResult {
-        let query = Map[String]{ "partNumber" => number.to_string(), "uploadId" => upload_id }
-        let res = this.call(Request { method: "PUT", bucket: bucket, key: key, query: query, body: data }) ! {
-            return PartResult { number: number, err: E }
-        }
-        return PartResult { number: number, etag: res.headers.get("etag") !? "" }
-    }
-
-    fn abort_upload(bucket: String, key: String, upload_id: String) !Error {
+    /// Aborts an in-progress multipart upload, freeing storage for all uploaded parts.
+    + fn abort_multipart_upload(bucket: String, key: String, upload_id: String) !Error {
+        check_names(bucket, key) !>
+        if upload_id.length == 0 : throw .invalid("The upload id is empty")
         this.call(Request { method: "DELETE", bucket: bucket, key: key, query: Map[String]{ "uploadId" => upload_id } }) !>
     }
+
+    /// Lists in-progress multipart uploads in `bucket` (useful for cleanup and resumption).
+    + fn list_multipart_uploads(bucket: String, options: ?ListUploadsOptions (null)) ListUploadsPage !Error {
+        validate_bucket(bucket) !>
+        let o = options ?? ListUploadsOptions {}
+        let query = Map[String]{ "uploads" => "", "encoding-type" => "url" }
+        if o.prefix.length > 0 : query.set("prefix", o.prefix)
+        if o.delimiter.length > 0 : query.set("delimiter", o.delimiter)
+        if o.max_uploads != 1000 : query.set("max-uploads", o.max_uploads.to_string())
+        if o.key_marker.length > 0 : query.set("key-marker", o.key_marker)
+        if o.upload_id_marker.length > 0 : query.set("upload-id-marker", o.upload_id_marker)
+        let res = this.call(Request { method: "GET", bucket: bucket, query: query }) !>
+        let root = parse_xml(res.body) !>
+        let encoded = root.text_of("EncodingType") == "url"
+        let page = ListUploadsPage {
+            truncated: root.text_of("IsTruncated") == "true"
+            next_key_marker: decode_xml_text(root.text_of("NextKeyMarker"), encoded)
+            next_upload_id_marker: root.text_of("NextUploadIdMarker")
+        }
+        each root.children as node {
+            if node.name == "Upload" {
+                page.uploads.append(MultipartUploadInfo {
+                    key: decode_xml_text(node.text_of("Key"), encoded)
+                    upload_id: node.text_of("UploadId")
+                    initiated: node.text_of("Initiated")
+                    storage_class: node.text_of("StorageClass")
+                })
+            } else if node.name == "CommonPrefixes" {
+                page.prefixes.append(decode_xml_text(node.text_of("Prefix"), encoded))
+            }
+        }
+        return page
+    }
+
+    /// Lists the parts already uploaded for `upload_id` (for resuming an interrupted upload).
+    + fn list_parts(bucket: String, key: String, upload_id: String, options: ?ListPartsOptions (null)) ListPartsPage !Error {
+        check_names(bucket, key) !>
+        if upload_id.length == 0 : throw .invalid("The upload id is empty")
+        let o = options ?? ListPartsOptions {}
+        let query = Map[String]{ "uploadId" => upload_id }
+        if o.max_parts != 1000 : query.set("max-parts", o.max_parts.to_string())
+        if o.part_number_marker > 0 : query.set("part-number-marker", o.part_number_marker.to_string())
+        let res = this.call(Request { method: "GET", bucket: bucket, key: key, query: query }) !>
+        let root = parse_xml(res.body) !>
+        let page = ListPartsPage {
+            truncated: root.text_of("IsTruncated") == "true"
+            next_part_number_marker: root.text_of("NextPartNumberMarker").to_uint() !? 0
+            storage_class: root.text_of("StorageClass")
+        }
+        each root.all("Part") as node {
+            page.parts.append(PartInfo {
+                part_number: node.text_of("PartNumber").to_uint() !? 0
+                size: node.text_of("Size").to_uint() !? 0
+                etag: unquote(node.text_of("ETag"))
+                last_modified: node.text_of("LastModified")
+            })
+        }
+        return page
+    }
+
+    /// Copies an object of any size (including > 5 GiB) inside the service using concurrent
+    /// `UploadPartCopy` requests, pinned to the source object's ETag for consistency.
+    ///
+    /// Aborts the multipart upload automatically if any part fails.
+    + fn copy_object_multipart(from_bucket: String, from_key: String, bucket: String, key: String, options: ?CopyOptions (null)) String !Error {
+        check_names(from_bucket, from_key) !>
+        check_names(bucket, key) !>
+        let src_ver = isset(options) ? options.source_version_id : ""
+        let head = this.head_object(from_bucket, from_key, GetOptions { version_id: src_ver }) !>
+        if head.size == 0 {
+            return this.copy_object_with(from_bucket, from_key, bucket, key, options) !>
+        }
+        let part_size = this.part_size_for(head.size) !>
+
+        // Prepare destination PutOptions (preserving source metadata unless directive is replace)
+        let put_opts = PutOptions {}
+        if isset(options) && options.metadata_directive == MetadataDirective.replace {
+            put_opts.content_type = options.content_type
+            put_opts.metadata = options.metadata
+            put_opts.headers = options.headers
+            put_opts.if_match = options.if_match
+            put_opts.if_none_match = options.if_none_match
+        } else {
+            put_opts.content_type = head.content_type
+            put_opts.metadata = head.metadata
+            if isset(options) {
+                put_opts.headers = options.headers
+                put_opts.if_match = options.if_match
+                put_opts.if_none_match = options.if_none_match
+            }
+        }
+
+        let upload_id = this.create_multipart_upload_internal(bucket, key, put_opts, "") !>
+        let concurrency = this.config.upload_concurrency > 0 ? this.config.upload_concurrency : 1
+        let tasks = Array[co(PartResult)]{}
+        let parts = Array[CompletedPart]{}
+        let failure: ?PartResult = null
+        let offset: uint = 0
+        let number: uint = 0
+        let src_if_match = isset(options) && options.source_if_match.length > 0 ? options.source_if_match : (head.etag.length > 0 ? "\"" + head.etag + "\"" : "")
+
+        while offset < head.size {
+            let rem = head.size - offset
+            let len = rem < part_size ? rem : part_size
+            number++
+            if number > MAX_PARTS {
+                failure = PartResult { number: number, err: .invalid("More than 10000 parts; raise Config.part_size") }
+                break
+            }
+            let part_opts = CopyPartOptions {
+                offset: offset
+                length: len
+                source_version_id: src_ver
+                source_if_match: src_if_match
+                source_if_none_match: isset(options) ? options.source_if_none_match : ""
+                source_if_modified_since: isset(options) ? options.source_if_modified_since : ""
+                source_if_unmodified_since: isset(options) ? options.source_if_unmodified_since : ""
+            }
+            tasks.append(co this.copy_part_task(from_bucket, from_key, bucket, key, upload_id, number, part_opts))
+            offset += len
+            if tasks.length >= concurrency {
+                let task = tasks.pop_first() ! break
+                let result = await task
+                if isset(result.err) {
+                    failure = result
+                    break
+                }
+                let p = result.part
+                if isset(p) : parts.append(p)
+            }
+        }
+        each tasks as task {
+            let result = await task
+            if isset(result.err) && !isset(failure) {
+                failure = result
+            } else {
+                let p = result.part
+                if isset(p) : parts.append(p)
+            }
+        }
+        if isset(failure) {
+            this.abort_multipart_upload(bucket, key, upload_id) _
+            throw_part(failure)
+        }
+        return this.complete_multipart_upload(bucket, key, upload_id, parts, put_opts) ! {
+            this.abort_multipart_upload(bucket, key, upload_id) _
+            throw E
+        }
+    }
+
+    // Zero-copy multipart upload for an in-memory String (`String.range` shares storage)
+    fn put_parts_string(bucket: String, key: String, data: String, options: ?PutOptions, guessed_type: String, part_size: uint) String !Error {
+        let upload_id = this.create_multipart_upload_internal(bucket, key, options, guessed_type) !>
+        return this.send_string_parts(bucket, key, upload_id, data, part_size, options) ! {
+            this.abort_multipart_upload(bucket, key, upload_id) _
+            throw E
+        }
+    }
+
+    fn send_string_parts(bucket: String, key: String, upload_id: String, data: String, part_size: uint, options: ?PutOptions) String !Error {
+        let concurrency = this.config.upload_concurrency > 0 ? this.config.upload_concurrency : 1
+        let tasks = Array[co(PartResult)]{}
+        let parts = Array[CompletedPart]{}
+        let failure: ?PartResult = null
+        let offset: uint = 0
+        let number: uint = 0
+        while offset < data.length {
+            let rem = data.length - offset
+            let len = rem < part_size ? rem : part_size
+            number++
+            if number > MAX_PARTS {
+                failure = PartResult { number: number, err: .invalid("More than 10000 parts; raise Config.part_size") }
+                break
+            }
+            let slice = data.range(offset, len)
+            tasks.append(co this.upload_part_task(bucket, key, upload_id, number, slice, options))
+            offset += len
+            if tasks.length >= concurrency {
+                let task = tasks.pop_first() ! break
+                let result = await task
+                if isset(result.err) {
+                    failure = result
+                    break
+                }
+                let p = result.part
+                if isset(p) : parts.append(p)
+            }
+        }
+        each tasks as task {
+            let result = await task
+            if isset(result.err) && !isset(failure) {
+                failure = result
+            } else {
+                let p = result.part
+                if isset(p) : parts.append(p)
+            }
+        }
+        if isset(failure) : throw_part(failure)
+        return this.complete_multipart_upload(bucket, key, upload_id, parts, options) !>
+    }
+
+    // Direct-slice multipart upload for a local &[u8] payload
+    fn put_parts_bytes(bucket: String, key: String, data: local &[u8], options: ?PutOptions, guessed_type: String, part_size: uint) String !Error {
+        let upload_id = this.create_multipart_upload_internal(bucket, key, options, guessed_type) !>
+        return this.send_bytes_parts(bucket, key, upload_id, data, part_size, options) ! {
+            this.abort_multipart_upload(bucket, key, upload_id) _
+            throw E
+        }
+    }
+
+    fn send_bytes_parts(bucket: String, key: String, upload_id: String, data: local &[u8], part_size: uint, options: ?PutOptions) String !Error {
+        let concurrency = this.config.upload_concurrency > 0 ? this.config.upload_concurrency : 1
+        let tasks = Array[co(PartResult)]{}
+        let parts = Array[CompletedPart]{}
+        let failure: ?PartResult = null
+        let offset: uint = 0
+        let number: uint = 0
+        while offset < data.length {
+            let rem = data.length - offset
+            let len = rem < part_size ? rem : part_size
+            number++
+            if number > MAX_PARTS {
+                failure = PartResult { number: number, err: .invalid("More than 10000 parts; raise Config.part_size") }
+                break
+            }
+            let chunk = data.view(offset, len).to_string()
+            tasks.append(co this.upload_part_task(bucket, key, upload_id, number, chunk, options))
+            offset += len
+            if tasks.length >= concurrency {
+                let task = tasks.pop_first() ! break
+                let result = await task
+                if isset(result.err) {
+                    failure = result
+                    break
+                }
+                let p = result.part
+                if isset(p) : parts.append(p)
+            }
+        }
+        each tasks as task {
+            let result = await task
+            if isset(result.err) && !isset(failure) {
+                failure = result
+            } else {
+                let p = result.part
+                if isset(p) : parts.append(p)
+            }
+        }
+        if isset(failure) : throw_part(failure)
+        return this.complete_multipart_upload(bucket, key, upload_id, parts, options) !>
+    }
+
+    // A multipart upload of everything `reader` gives
+    fn put_parts(bucket: String, key: String, reader: io.Reader, options: ?PutOptions, guessed_type: String, part_size: uint) String !Error {
+        let upload_id = this.create_multipart_upload_internal(bucket, key, options, guessed_type) !>
+        return this.send_parts(bucket, key, upload_id, reader, part_size, options) ! {
+            this.abort_multipart_upload(bucket, key, upload_id) _
+            throw E
+        }
+    }
+
+    fn send_parts(bucket: String, key: String, upload_id: String, reader: io.Reader, part_size: uint, options: ?PutOptions) String !Error {
+        let concurrency = this.config.upload_concurrency > 0 ? this.config.upload_concurrency : 1
+        let tasks = Array[co(PartResult)]{}
+        let parts = Array[CompletedPart]{}
+        let failure: ?PartResult = null
+        let read_failed = false
+        let number: uint = 0
+        while true {
+            let data = read_part(reader, part_size, part_size) ! {
+                read_failed = true
+                break
+            }
+            if data.length == 0 && number > 0 : break
+            number++
+            if number > MAX_PARTS {
+                failure = PartResult { number: number, err: .invalid("More than 10000 parts; raise Config.part_size") }
+                break
+            }
+            tasks.append(co this.upload_part_task(bucket, key, upload_id, number, data, options))
+            if tasks.length >= concurrency {
+                let task = tasks.pop_first() ! break
+                let result = await task
+                if isset(result.err) {
+                    failure = result
+                    break
+                }
+                let p = result.part
+                if isset(p) : parts.append(p)
+            }
+            if data.length < part_size : break
+        }
+        // Every started part is awaited, also after a failure
+        each tasks as task {
+            let result = await task
+            if isset(result.err) && !isset(failure) {
+                failure = result
+            } else {
+                let p = result.part
+                if isset(p) : parts.append(p)
+            }
+        }
+        if isset(failure) : throw_part(failure)
+        if read_failed : throw .io("Reading the data to upload failed")
+        return this.complete_multipart_upload(bucket, key, upload_id, parts, options) !>
+    }
+
+    fn upload_part_string(bucket: String, key: String, upload_id: String, number: uint, data: String, options: ?PutOptions) CompletedPart !Error {
+        let query = Map[String]{ "partNumber" => number.to_string(), "uploadId" => upload_id }
+        let req = Request { method: "PUT", bucket: bucket, key: key, query: query, body: data }
+        let crc32 = ""
+        let crc32c = ""
+        let sha256 = ""
+        if isset(options) {
+            if options.content_md5 : req.headers.set("content-md5", md5_base64(data))
+            match options.checksum {
+                .crc32 => {
+                    crc32 = crc32_base64(data)
+                    req.headers.set("x-amz-checksum-crc32", crc32)
+                }
+                .crc32c => {
+                    crc32c = crc32c_base64(data)
+                    req.headers.set("x-amz-checksum-crc32c", crc32c)
+                }
+                .sha256 => {
+                    sha256 = sha256_base64(data)
+                    req.headers.set("x-amz-checksum-sha256", sha256)
+                }
+                .none => {}
+            }
+        }
+        let res = this.call(req) !>
+        return CompletedPart {
+            part_number: number
+            etag: unquote(res.headers.get("etag") !? "")
+            checksum_crc32: crc32
+            checksum_crc32c: crc32c
+            checksum_sha256: sha256
+        }
+    }
+
+    fn upload_part_task(bucket: String, key: String, upload_id: String, number: uint, data: String, options: ?PutOptions) PartResult {
+        let part = this.upload_part_string(bucket, key, upload_id, number, data, options) ! {
+            return PartResult { number: number, err: E }
+        }
+        return PartResult { number: number, part: part }
+    }
+
+    fn copy_part_task(from_bucket: String, from_key: String, bucket: String, key: String, upload_id: String, number: uint, options: CopyPartOptions) PartResult {
+        let part = this.upload_part_copy(from_bucket, from_key, bucket, key, upload_id, number, options) ! {
+            return PartResult { number: number, err: E }
+        }
+        return PartResult { number: number, part: part }
+    }
+}
+
+fn check_part_args(upload_id: String, part_number: uint) !Error {
+    if upload_id.length == 0 : throw .invalid("The upload id is empty")
+    if part_number == 0 || part_number > MAX_PARTS : throw .invalid("Part number must be between 1 and 10000")
+}
+
+fn decode_xml_text(text: String, encoded: bool) String {
+    return encoded ? url.decode(text) : text
 }
 
 fn throw_part(r: PartResult) !Error $throw {
@@ -111,35 +726,31 @@ fn throw_part(r: PartResult) !Error $throw {
     throw prefixed
 }
 
-// Up to `max` bytes, fewer only at the end of the stream
-fn read_full(reader: io.Reader, max: uint) String !Error {
-    let buf = ByteBuffer.new(max < 1024 * 1024 ? max : 1024 * 1024)
+// Reads up to `max` bytes, preallocating `initial_cap` (clamped to `max`) to avoid growth
+// reallocations on fixed-size parts and transferring storage to `String` without copying
+fn read_part(reader: io.Reader, max: uint, initial_cap: uint) String !Error {
+    if max == 0 : return ""
+    let cap = initial_cap < max ? initial_cap : max
+    let buf = ByteBuffer.new(cap)
     while buf.length < max {
         let want = max - buf.length
         if want > 1024 * 1024 : want = 1024 * 1024
         buf.reserve(want)
-        let n = reader.read(buf.view_spare(want)) ! {
+        let avail = buf.size - buf.length
+        if avail > want : avail = want
+        // Non-escaping local slice passed to `io.Reader.read` avoids setting `buf.lent` so
+        // `buf.into_string()` adopts the backing storage without copying.
+        @unsafe
+        let spare = [u8]{ owner: null, data: @ref(@ptrv(buf.data, u8, buf.length)), length: avail }
+        let n = reader.read(spare) ! {
             if E is .closed : break
             throw .io("Reading the data to upload failed")
         }
         if n == 0 : break
+        if n > avail : throw .io("Reading the data to upload failed")
         buf.skip(n)
     }
     return buf.into_string()
-}
-
-class StringReader is io.Reader {
-    data: String
-    pos: uint (0)
-
-    + fn read(buf: local mut &[u8]) uint !io.IoError {
-        let n = this.data.length - this.pos
-        if n > buf.length : n = buf.length
-        @unsafe
-        mem.copy_bytes(this.data.data.@offset(this.pos), buf.data, n)
-        this.pos += n
-        return n
-    }
 }
 
 // `first`, then the rest of `rest`
@@ -152,8 +763,7 @@ class ChainReader is io.Reader {
         if this.pos < this.first.length {
             let n = this.first.length - this.pos
             if n > buf.length : n = buf.length
-            @unsafe
-            mem.copy_bytes(this.first.data.@offset(this.pos), buf.data, n)
+            mem.copy(this.first.view(this.pos, n), buf.view(0, n))
             this.pos += n
             return n
         }

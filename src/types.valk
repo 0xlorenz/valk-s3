@@ -1,3 +1,23 @@
+/// Additional integrity checksum sent with an upload (AWS S3 flexible checksums).
++ enum ChecksumAlgorithm {
+    /// No extra flexible checksum header.
+    none
+    /// IEEE CRC-32 (`x-amz-checksum-crc32`).
+    crc32
+    /// Castagnoli CRC-32C (`x-amz-checksum-crc32c`).
+    crc32c
+    /// SHA-256 (`x-amz-checksum-sha256`).
+    sha256
+}
+
+/// Whether a server-side copy keeps the source object's metadata or replaces it.
++ enum MetadataDirective {
+    /// Keep the source object's metadata and content type.
+    copy
+    /// Replace metadata and content type with the values supplied in `CopyOptions`.
+    replace
+}
+
 /// What is known about a stored object.
 ///
 /// `head_object` and the downloads fill in everything but `storage_class`; a listing fills in
@@ -6,6 +26,9 @@
     + key: String ("")
     /// The size in bytes; for a ranged download, the size of the part that was sent.
     + size: uint (0)
+    /// The total size of the object in bytes; for a ranged download (206), parsed from
+    /// `Content-Range`, otherwise equal to `size`.
+    + total_size: uint (0)
     /// The entity tag, without quotes. For a single upload the hex MD5 of the content; for a
     /// multipart upload it ends in `-` and the number of parts.
     + etag: String ("")
@@ -13,6 +36,14 @@
     + last_modified: String ("")
     + content_type: String ("")
     + storage_class: String ("")
+    /// The object version id (`x-amz-version-id`), when bucket versioning is enabled.
+    + version_id: String ("")
+    /// The `Cache-Control` header stored with the object.
+    + cache_control: String ("")
+    /// The `Content-Disposition` header stored with the object.
+    + content_disposition: String ("")
+    /// The `Content-Encoding` header stored with the object.
+    + content_encoding: String ("")
     /// The user metadata (`x-amz-meta-*` headers), by lowercase name without the prefix.
     + metadata: Map[String] (.{})
 }
@@ -27,14 +58,101 @@
     /// Other headers to send, such as `Cache-Control`, `Content-Disposition`, `x-amz-acl` or
     /// `x-amz-storage-class`.
     + headers: Map[String] (.{})
+    /// Conditional write: succeed only if the existing object's ETag matches (`If-Match`).
+    + if_match: String ("")
+    /// Conditional write: succeed only if no matching object exists (`If-None-Match`, e.g. `"*"`).
+    + if_none_match: String ("")
+    /// Computes and sends `Content-MD5` on single-part uploads and multipart parts.
+    + content_md5: bool (false)
+    /// Computes and sends an AWS S3 flexible checksum header on uploads.
+    + checksum: ChecksumAlgorithm (ChecksumAlgorithm.none)
 }
 
-/// Settings for a download.
+/// Settings for a download or `head_object`.
 + class GetOptions {
     /// The first byte to download.
     + offset: uint (0)
     /// The number of bytes to download from `offset` on; 0 downloads up to the end.
     + length: uint (0)
+    /// Only return the object if its ETag matches (`If-Match`).
+    + if_match: String ("")
+    /// Only return the object if its ETag does not match (`If-None-Match`).
+    + if_none_match: String ("")
+    /// Only return the object if modified since this HTTP date (`If-Modified-Since`).
+    + if_modified_since: String ("")
+    /// Only return the object if not modified since this HTTP date (`If-Unmodified-Since`).
+    + if_unmodified_since: String ("")
+    /// Specific object version id to read (`versionId`).
+    + version_id: String ("")
+    /// Extra request headers.
+    + headers: Map[String] (.{})
+}
+
+/// Settings for `copy_object_with` and `copy_object_multipart`.
++ class CopyOptions {
+    /// Whether to keep (`copy`) or replace (`replace`) the source object's metadata.
+    + metadata_directive: MetadataDirective (MetadataDirective.copy)
+    /// The `Content-Type` of the destination when `metadata_directive` is `replace`.
+    + content_type: String ("")
+    /// User metadata for the destination when `metadata_directive` is `replace`.
+    + metadata: Map[String] (.{})
+    /// Extra headers such as `x-amz-storage-class`, `x-amz-acl`, `Cache-Control`.
+    + headers: Map[String] (.{})
+    /// Specific version id of the source object to copy.
+    + source_version_id: String ("")
+    /// Copy only if the source ETag matches (`x-amz-copy-source-if-match`).
+    + source_if_match: String ("")
+    /// Copy only if the source ETag does not match (`x-amz-copy-source-if-none-match`).
+    + source_if_none_match: String ("")
+    /// Copy only if the source was modified since (`x-amz-copy-source-if-modified-since`).
+    + source_if_modified_since: String ("")
+    /// Copy only if the source was not modified since (`x-amz-copy-source-if-unmodified-since`).
+    + source_if_unmodified_since: String ("")
+    /// Conditional destination write: succeed only if destination ETag matches (`If-Match`).
+    + if_match: String ("")
+    /// Conditional destination write: succeed only if destination does not exist (`If-None-Match`).
+    + if_none_match: String ("")
+}
+
+/// Settings for `upload_part_copy`.
++ class CopyPartOptions {
+    /// First byte of the source object to copy; when both `offset` and `length` are 0, the
+    /// whole source object is copied into the part.
+    + offset: uint (0)
+    /// Number of bytes to copy from `offset`; required (> 0) when specifying a byte range.
+    + length: uint (0)
+    /// Specific version id of the source object to copy.
+    + source_version_id: String ("")
+    /// Copy only if the source ETag matches (`x-amz-copy-source-if-match`).
+    + source_if_match: String ("")
+    /// Copy only if the source ETag does not match (`x-amz-copy-source-if-none-match`).
+    + source_if_none_match: String ("")
+    /// Copy only if the source was modified since (`x-amz-copy-source-if-modified-since`).
+    + source_if_modified_since: String ("")
+    /// Copy only if the source was not modified since (`x-amz-copy-source-if-unmodified-since`).
+    + source_if_unmodified_since: String ("")
+}
+
+/// Settings for `presign_url`.
++ class PresignOptions {
+    /// How long the URL remains valid, from 1 to 604800 seconds (7 days).
+    + expires_seconds: uint (3600)
+    /// Additional query parameters to include in the URL and signature.
+    + query: Map[String] (.{})
+    /// Additional headers to require and sign (e.g. `x-amz-meta-owner`).
+    + headers: Map[String] (.{})
+    /// Signs the `Content-Type` header so the client using the URL must send the same type.
+    + content_type: String ("")
+    /// Signs the `Content-MD5` header so the client using the URL must send matching content.
+    + content_md5: String ("")
+    /// Presigns access to a specific object version (`versionId`).
+    + version_id: String ("")
+    /// Overrides the `Content-Type` response header returned on download.
+    + response_content_type: String ("")
+    /// Overrides the `Content-Disposition` response header returned on download.
+    + response_content_disposition: String ("")
+    /// Overrides the `Cache-Control` response header returned on download.
+    + response_cache_control: String ("")
 }
 
 /// Settings for one page of `list_objects`.
@@ -62,9 +180,124 @@
     + next_token: String ("")
 }
 
-/// A key that `delete_objects` could not delete, with the server's error code and message.
+/// A bucket returned by `list_buckets_info` or `head_bucket`.
++ class BucketInfo {
+    + name: String ("")
+    + creation_date: String ("")
+    + region: String ("")
+}
+
+/// A key (and optional version id) passed to `delete_object_versions`.
++ class ObjectIdentifier {
+    + key: String
+    + version_id: String ("")
+}
+
+/// A key that `delete_objects` or `delete_object_versions` could not delete, with the server's
+/// error code and message.
 + class DeleteFailure {
     + key: String
     + code: String
     + message: String
+    + version_id: String ("")
+}
+
+/// One uploaded part passed to `complete_multipart_upload`.
++ class CompletedPart {
+    /// 1-based part number (1..=10000).
+    + part_number: uint
+    /// ETag returned by `upload_part` or `upload_part_copy`.
+    + etag: String
+    /// Optional base64 CRC-32 checksum of the part (when using `ChecksumAlgorithm.crc32`).
+    + checksum_crc32: String ("")
+    /// Optional base64 CRC-32C checksum of the part (when using `ChecksumAlgorithm.crc32c`).
+    + checksum_crc32c: String ("")
+    /// Optional base64 SHA-256 checksum of the part (when using `ChecksumAlgorithm.sha256`).
+    + checksum_sha256: String ("")
+}
+
+/// An in-progress multipart upload returned by `list_multipart_uploads`.
++ class MultipartUploadInfo {
+    + key: String ("")
+    + upload_id: String ("")
+    + initiated: String ("")
+    + storage_class: String ("")
+}
+
+/// Settings for `list_multipart_uploads`.
++ class ListUploadsOptions {
+    + prefix: String ("")
+    + delimiter: String ("")
+    + max_uploads: uint (1000)
+    + key_marker: String ("")
+    + upload_id_marker: String ("")
+}
+
+/// One page of in-progress multipart uploads from `list_multipart_uploads`.
++ class ListUploadsPage {
+    + uploads: Array[MultipartUploadInfo] (.{})
+    + prefixes: Array[String] (.{})
+    + truncated: bool (false)
+    + next_key_marker: String ("")
+    + next_upload_id_marker: String ("")
+}
+
+/// One uploaded part returned by `list_parts`.
++ class PartInfo {
+    + part_number: uint (0)
+    + size: uint (0)
+    + etag: String ("")
+    + last_modified: String ("")
+}
+
+/// Settings for `list_parts`.
++ class ListPartsOptions {
+    + max_parts: uint (1000)
+    + part_number_marker: uint (0)
+}
+
+/// One page of uploaded parts from `list_parts`.
++ class ListPartsPage {
+    + parts: Array[PartInfo] (.{})
+    + truncated: bool (false)
+    + next_part_number_marker: uint (0)
+    + storage_class: String ("")
+}
+
+/// One object version returned by `list_object_versions`.
++ class ObjectVersion {
+    + key: String ("")
+    + version_id: String ("")
+    + is_latest: bool (false)
+    + size: uint (0)
+    + etag: String ("")
+    + last_modified: String ("")
+    + storage_class: String ("")
+}
+
+/// A delete marker returned by `list_object_versions`.
++ class DeleteMarker {
+    + key: String ("")
+    + version_id: String ("")
+    + is_latest: bool (false)
+    + last_modified: String ("")
+}
+
+/// Settings for `list_object_versions`.
++ class ListVersionsOptions {
+    + prefix: String ("")
+    + delimiter: String ("")
+    + max_keys: uint (1000)
+    + key_marker: String ("")
+    + version_id_marker: String ("")
+}
+
+/// One page of object versions and delete markers from `list_object_versions`.
++ class ListVersionsPage {
+    + versions: Array[ObjectVersion] (.{})
+    + delete_markers: Array[DeleteMarker] (.{})
+    + prefixes: Array[String] (.{})
+    + truncated: bool (false)
+    + next_key_marker: String ("")
+    + next_version_id_marker: String ("")
 }

@@ -1,4 +1,6 @@
 use s3
+use valk.fs
+use valk.crypto
 
 value SLOW_DOWN ("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>SlowDown</Code><Message>Please reduce your request rate.</Message><RequestId>R1</RequestId></Error>")
 
@@ -96,4 +98,155 @@ test "Scripted: answers that cannot be read" {
     c.list_objects("b") ! if E is .protocol : count++
     assert(count == 3)
     assert(await running)
+}
+
+fn header_from_raw(raw_head: String, lower_name: String) String {
+    each raw_head.split("\r\n") as line {
+        let colon = line.index_of_byte(':') !? 0
+        if colon == 0 : continue
+        let name = line.range(0, colon).trim().lower()
+        if name == lower_name : return line.range(colon + 1, line.length - colon - 1).trim()
+    }
+    return ""
+}
+
+test "Scripted: retried signed request has a valid SigV4 signature without stale authorization" {
+    let fake = fake_server().reply(503, SLOW_DOWN).reply(200, "retried-ok")
+    let running = co serve(fake)
+    let c = s3.Client.new(fake.config()) !!
+    let body = c.get_object("b", "k") !!
+    assert(body == "retried-ok")
+    assert(await running)
+    assert(fake.request_heads.length == 2)
+
+    let head1 = fake.request_heads.get(0) !!
+    let head2 = fake.request_heads.get(1) !!
+    let auth1 = header_from_raw(head1, "authorization")
+    let auth2 = header_from_raw(head2, "authorization")
+    assert(auth1.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date,"))
+    assert(auth2.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date,"))
+    assert(!auth2.contains("SignedHeaders=authorization"))
+    assert(!auth2.contains(";authorization"))
+
+    // Cryptographically verify attempt 2's Authorization signature matches SigV4 over its captured headers
+    let date2 = header_from_raw(head2, "x-amz-date")
+    let host2 = header_from_raw(head2, "host")
+    let hash2 = header_from_raw(head2, "x-amz-content-sha256")
+    let signer = s3.Signer { access_key: "a", secret_key: "b", region: "us-east-1" }
+    let canonical2 = signer.canonical_request("GET", "/b/k", null, Map[String]{
+        "host" => host2
+        "x-amz-content-sha256" => hash2
+        "x-amz-date" => date2
+    }, hash2)
+    let scope2 = date2.range(0, 8) + "/us-east-1/s3/aws4_request"
+    let to_sign2 = "AWS4-HMAC-SHA256\n" + date2 + "\n" + scope2 + "\n" + crypto.hash_hex(canonical2, crypto.HashAlgorithm.sha256)
+    let k = crypto.Hmac.sign(date2.range(0, 8), crypto.HashAlgorithm.sha256, "AWS4b")
+    k = crypto.Hmac.sign("us-east-1", crypto.HashAlgorithm.sha256, k)
+    k = crypto.Hmac.sign("s3", crypto.HashAlgorithm.sha256, k)
+    k = crypto.Hmac.sign("aws4_request", crypto.HashAlgorithm.sha256, k)
+    let expected_sig2 = crypto.Hmac.sign_hex(to_sign2, crypto.HashAlgorithm.sha256, k)
+    assert(auth2.ends_with("Signature=" + expected_sig2))
+}
+
+test "Scripted: call_into does not retry after data already passed HOLD_LIMIT" {
+    // Error body > 64 KiB forces sink.passing = true before response finishes
+    let huge_err = "x".repeat(70 * 1024)
+    let fake = fake_server().reply(503, huge_err)
+    let running = co serve(fake)
+    let config = fake.config()
+    config.retries = 2
+    let c = s3.Client.new(config) !!
+    let out = ByteBuffer.new()
+    let got_503 = false
+    c.get_object_into("b", "k", out) ! {
+        got_503 = E is .response && E.status == 503
+    }
+    assert(got_503)
+    assert(await running)
+    assert(fake.requests.length == 1)
+}
+
+test "Scripted: retries 429 (with Retry-After), 408, 502, and 504" {
+    let fake = fake_server()
+        .reply_with(429, SLOW_DOWN, "Retry-After", "0")
+        .reply(408)
+        .reply(502)
+        .reply(504)
+        .reply(200, "recovered")
+    let running = co serve(fake)
+    let config = fake.config()
+    config.retries = 4
+    let c = s3.Client.new(config) !!
+    assert((c.get_object("b", "k") !!) == "recovered")
+    assert(await running)
+    assert(fake.requests.length == 5)
+}
+
+test "Scripted: XML DoS depth limit and invalid Unicode scalar references" {
+    let deep = "<a>".repeat(70) + "x" + "</a>".repeat(70)
+    let fake = fake_server()
+        .reply(200, deep)
+        .reply(200, "<ListBucketResult><Contents><Key>a&#0;b</Key></Contents></ListBucketResult>")
+        .reply(200, "<ListBucketResult><Contents><Key>a&#xD800;b</Key></Contents></ListBucketResult>")
+        .reply(200, "<ListBucketResult><Contents><Key>a&#xDFFF;b</Key></Contents></ListBucketResult>")
+        .reply(200, "<ListBucketResult><Contents><Key>a&#x110000;b</Key></Contents></ListBucketResult>")
+        .reply(200, "<ListBucketResult><Contents><Key>ok&#x1F600;</Key></Contents></ListBucketResult>")
+    let running = co serve(fake)
+    let c = s3.Client.new(fake.config()) !!
+    let rejected: uint = 0
+    each 0 .. 5 {
+        c.list_objects("b") ! if E is .protocol : rejected++
+    }
+    assert(rejected == 5)
+    let page = c.list_objects("b") !!
+    assert(page.objects.length == 1)
+    assert((page.objects.get(0) !!).key == "ok😀")
+    assert(await running)
+}
+
+test "Scripted: list_all and ObjectIterator guard against repeated continuation tokens" {
+    let stuck = "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>loop-tok</NextContinuationToken><Contents><Key>a</Key></Contents></ListBucketResult>"
+    let fake = fake_server().reply(200, stuck).reply(200, stuck).reply(200, stuck).reply(200, stuck)
+    let running = co serve(fake)
+    let c = s3.Client.new(fake.config()) !!
+
+    let list_all_stopped = false
+    c.list_all("b") ! if E is .protocol : list_all_stopped = true
+    assert(list_all_stopped)
+
+    let iter = c.objects("b")
+    let first = iter.next() !!
+    assert(isset(first) && first.key == "a")
+    let iter_stopped = false
+    iter.next() ! if E is .protocol : iter_stopped = true
+    assert(iter_stopped)
+    assert(await running)
+}
+
+test "Scripted: create_bucket sends XML-escaped LocationConstraint on custom endpoint" {
+    let fake = fake_server().reply(200)
+    let running = co serve(fake)
+    let cfg = fake.config()
+    cfg.region = "eu-west-1"
+    let c = s3.Client.new(cfg) !!
+    c.create_bucket("custom-region-bucket") !!
+    assert(await running)
+    let head = fake.request_heads.get(0) !!
+    let body = fake.request_bodies.get(0) !!
+    assert(header_from_raw(head, "content-type") == "application/xml")
+    assert(body.contains("<LocationConstraint>eu-west-1</LocationConstraint>"))
+}
+
+test "Scripted: explicit Content-Type in options.headers beats guessed file MIME type" {
+    let fake = fake_server().reply_with(200, "", "ETag", "\"abc\"")
+    let running = co serve(fake)
+    let c = s3.Client.new(fake.config()) !!
+    fs.create_dir_all(tmp_dir()) _
+    let path = tmp_dir() + "/custom-ct.html"
+    fs.write(path, "<p>hi</p>") !!
+    c.put_file("b", "k.html", path, s3.PutOptions { headers: .{ "Content-Type" => "application/x-custom" } }) !!
+    fs.delete_file(path) _
+    assert(await running)
+    let head = fake.request_heads.get(0) !!
+    assert(header_from_raw(head, "content-type") == "application/x-custom")
 }

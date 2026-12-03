@@ -1,0 +1,421 @@
+use s3
+use valk.io
+use valk.fs
+use valk.http
+use valk.crypto
+
+test "Advanced: put_bytes (single and multipart) and buffer-reusing get_object_in" {
+    let c = multipart_client(4)
+    defer c.close()
+    let bucket = fresh_bucket(c, "adv-bytes")
+
+    // Small put_bytes from ByteBuffer
+    let small = ByteBuffer.new(64)
+    small.write("hello raw bytes")
+    let etag1 = c.put_bytes(bucket, "small.bin", small, s3.PutOptions { content_type: "application/octet-stream" }) !!
+    assert(etag1 == crypto.hash_hex("hello raw bytes", crypto.HashAlgorithm.md5))
+
+    // Large put_bytes above multipart_threshold
+    let big_str = pattern(11 * 1024 * 1024 + 13, 19)
+    let big_buf = ByteBuffer.new(big_str.length)
+    big_buf.write(big_str)
+    let etag2 = c.put_bytes(bucket, "big.bin", big_buf) !!
+    assert(etag2.ends_with("-3"))
+
+    // Reuse one ByteBuffer across multiple get_object_in calls
+    let out = ByteBuffer.new(1024)
+    let info1 = c.get_object_in(bucket, "big.bin", out) !!
+    assert(info1.size == big_str.length)
+    assert(info1.total_size == big_str.length)
+    assert(out.length == big_str.length)
+    assert(out.to_string() == big_str)
+    let cap_after_big = out.size
+
+    // Downloading a smaller object reuses capacity and replaces contents
+    let info2 = c.get_object_in(bucket, "small.bin", out) !!
+    assert(info2.size == 15)
+    assert(out.to_string() == "hello raw bytes")
+    assert(out.size == cap_after_big)
+
+    // Failed get_object_in leaves existing buffer contents untouched
+    let not_found = false
+    c.get_object_in(bucket, "missing-key", out) ! if E is .not_found : not_found = true
+    assert(not_found)
+    assert(out.to_string() == "hello raw bytes")
+}
+
+test "Advanced: push-based MultipartWriter (small, large, io.copy, abort)" {
+    let c = multipart_client(3)
+    defer c.close()
+    let bucket = fresh_bucket(c, "adv-writer")
+
+    // Small upload (< part_size): single PUT on finish()
+    let w1 = c.open_writer(bucket, "small-stream.txt", s3.PutOptions { content_type: "text/plain" }) !!
+    w1.write("part-a-") !!
+    w1.write("part-b") !!
+    let etag1 = w1.finish() !!
+    assert(!etag1.contains("-"))
+    assert(w1.bytes_written == 13)
+    assert((c.get_object(bucket, "small-stream.txt") !!) == "part-a-part-b")
+
+    // Large upload (> part_size) via io.copy + close()
+    let data = pattern(11 * 1024 * 1024 + 7, 23)
+    let w2 = c.open_writer(bucket, "large-stream.bin") !!
+    let copied = io.copy(SlowReader { data: data }, w2) !!
+    assert(copied == data.length)
+    w2.close() !!
+    assert(w2.etag.ends_with("-3"))
+    assert((c.get_object(bucket, "large-stream.bin") !!) == data)
+
+    // Abort cleans up in-progress multipart upload
+    let w3 = c.open_writer(bucket, "aborted.bin") !!
+    w3.write(pattern(5 * 1024 * 1024 + 10, 31)) !!
+    assert((c.list_multipart_uploads(bucket) !!).uploads.length == 1)
+    w3.abort() !!
+    assert(!(c.object_exists(bucket, "aborted.bin") !!))
+    let uploads = c.list_multipart_uploads(bucket) !!
+    assert(uploads.uploads.length == 0)
+}
+
+test "Advanced: pull-based ObjectReader with seek, range, empty object, and ETag safety" {
+    let c = client()
+    defer c.close()
+    let bucket = fresh_bucket(c, "adv-reader")
+
+    let data = pattern(300 * 1024 + 9, 41)
+    c.put_object(bucket, "stream.bin", data, s3.PutOptions { content_type: "application/octet-stream" }) !!
+
+    let r = c.open_reader(bucket, "stream.bin", null, 64 * 1024) !!
+    defer r.close() _
+    assert(r.info.size == data.length)
+    assert(r.length == data.length)
+
+    let got = io.read_all(r, 17 * 1024) !!
+    assert(got.to_string() == data)
+    assert(r.position == data.length)
+
+    // Seek backwards into start and middle
+    assert((r.seek(100, io.SeekFrom.start) !!) == 100)
+    let piece = [u8]{ 0 x 50 }
+    io.read_exact(r, piece) !!
+    assert(piece.to_string() == data.range(100, 50))
+
+    assert((r.seek(-20, io.SeekFrom.end) !!) == data.length - 20)
+    let tail = [u8]{ 0 x 20 }
+    io.read_exact(r, tail) !!
+    assert(tail.to_string() == data.range(data.length - 20, 20))
+
+    // Empty object
+    c.put_object(bucket, "empty", "") !!
+    let re = c.open_reader(bucket, "empty") !!
+    let ebuf = [u8]{ 0 x 16 }
+    assert((re.read(ebuf) !!) == 0)
+    re.close() !!
+
+    // Overwriting the object mid-read fails with ETag mismatch (412)
+    let r2 = c.open_reader(bucket, "stream.bin", null, 64 * 1024) !!
+    let first_chunk = [u8]{ 0 x 1024 }
+    assert((r2.read(first_chunk) !!) == 1024)
+    c.put_object(bucket, "stream.bin", "overwritten!") !!
+    // Seek past the already-buffered 64 KiB chunk to force a new GET with If-Match
+    r2.seek(100 * 1024, io.SeekFrom.start) !!
+    let mismatch = false
+    r2.read(first_chunk) ! {
+        let err = r2.last_error
+        if isset(err) && err is .response && err.status == 412 : mismatch = true
+    }
+    assert(mismatch)
+    r2.close() !!
+}
+
+test "Advanced: parallel ranged downloads for get_file, get_object_in, and get_object" {
+    let cfg = test_config()
+    cfg.download_concurrency = 4
+    cfg.download_part_size = 128 * 1024
+    cfg.download_threshold = 256 * 1024
+    let c = s3.Client.new(cfg) !!
+    defer c.close()
+    let bucket = fresh_bucket(c, "adv-parallel-dl")
+
+    let data = pattern(1500 * 1024 + 37, 53)
+    c.put_object(bucket, "big.bin", data) !!
+
+    // Parallel get_object
+    assert((c.get_object(bucket, "big.bin") !!) == data)
+
+    // Parallel get_object_in (full and ranged)
+    let buf = ByteBuffer.new()
+    let info = c.get_object_in(bucket, "big.bin", buf) !!
+    assert(info.size == data.length)
+    assert(buf.to_string() == data)
+
+    let rinfo = c.get_object_in(bucket, "big.bin", buf, s3.GetOptions { offset: 1000, length: 600 * 1024 }) !!
+    assert(rinfo.size == 600 * 1024)
+    assert(buf.to_string() == data.range(1000, 600 * 1024))
+
+    // Parallel get_file
+    fs.create_dir_all(tmp_dir()) _
+    let path = tmp_dir() + "/parallel-dl.bin"
+    let finfo = c.get_file(bucket, "big.bin", path) !!
+    assert(finfo.size == data.length)
+    assert((fs.read(path) !? "") == data)
+    fs.delete_file(path) _
+}
+
+test "Advanced: atomic get_file preserves existing local file on error" {
+    let c = client()
+    defer c.close()
+    let bucket = fresh_bucket(c, "adv-atomic-file")
+    c.put_object(bucket, "new.txt", "fresh content") !!
+
+    fs.create_dir_all(tmp_dir()) _
+    let path = tmp_dir() + "/preserve-me.txt"
+    fs.write(path, "original local content") !!
+
+    // Failing download must leave original file untouched
+    let failed = false
+    c.get_file(bucket, "does-not-exist", path) ! if E is .not_found : failed = true
+    assert(failed)
+    assert(fs.exists(path))
+    assert((fs.read(path) !? "") == "original local content")
+
+    // Successful download atomically replaces the file
+    c.get_file(bucket, "new.txt", path) !!
+    assert((fs.read(path) !? "") == "fresh content")
+    fs.delete_file(path) _
+}
+
+test "Advanced: explicit multipart upload APIs, list_multipart_uploads, list_parts, and multipart copy" {
+    let c = multipart_client(2)
+    defer c.close()
+    let bucket = fresh_bucket(c, "adv-mp-explicit")
+
+    let up_id = c.create_multipart_upload(bucket, "manual.bin", s3.PutOptions {
+        content_type: "application/x-manual"
+        metadata: .{ "step" => "explicit" }
+    }) !!
+    assert(up_id.length > 0)
+
+    let listed_ups = c.list_multipart_uploads(bucket) !!
+    assert(listed_ups.uploads.length == 1)
+    assert((listed_ups.uploads.get(0) !!).upload_id == up_id)
+
+    let p1_data = pattern(5 * 1024 * 1024, 61)
+    let p2_data = pattern(128 * 1024, 67)
+    let p1 = c.upload_part(bucket, "manual.bin", up_id, 1, p1_data) !!
+    let p2 = c.upload_part(bucket, "manual.bin", up_id, 2, p2_data) !!
+
+    let parts_page = c.list_parts(bucket, "manual.bin", up_id) !!
+    assert(parts_page.parts.length == 2)
+    assert((parts_page.parts.get(0) !!).part_number == 1)
+    assert((parts_page.parts.get(0) !!).size == p1_data.length)
+    assert((parts_page.parts.get(1) !!).part_number == 2)
+    assert((parts_page.parts.get(1) !!).size == p2_data.length)
+
+    // Pass parts out of order to verify automatic sorting
+    let etag = c.complete_multipart_upload(bucket, "manual.bin", up_id, Array[s3.CompletedPart]{ p2, p1 }) !!
+    assert(etag.ends_with("-2"))
+    let expected = p1_data + p2_data
+    assert((c.get_object(bucket, "manual.bin") !!) == expected)
+
+    // copy_object_multipart preserves content and metadata across parts
+    let mp_copy_etag = c.copy_object_multipart(bucket, "manual.bin", bucket, "manual-copy.bin") !!
+    assert(mp_copy_etag.ends_with("-2"))
+    let copy_head = c.head_object(bucket, "manual-copy.bin") !!
+    assert(copy_head.size == expected.length)
+    assert(copy_head.content_type == "application/x-manual")
+    assert((copy_head.metadata.get("step") !? "") == "explicit")
+    assert((c.get_object(bucket, "manual-copy.bin") !!) == expected)
+
+    // copy_object_with MetadataDirective.copy does not wipe source metadata when setting headers
+    c.copy_object_with(bucket, "manual.bin", bucket, "kept-meta.bin", s3.CopyOptions {
+        metadata_directive: s3.MetadataDirective.copy
+    }) !!
+    let kept = c.head_object(bucket, "kept-meta.bin") !!
+    assert((kept.metadata.get("step") !? "") == "explicit")
+}
+
+test "Advanced: conditional requests, richer ObjectInfo, tagging, and upload checksums" {
+    let c = client()
+    defer c.close()
+    let bucket = fresh_bucket(c, "adv-cond-tag")
+
+    // Conditional create (If-None-Match: *)
+    let etag = c.put_object(bucket, "lock.txt", "first", s3.PutOptions {
+        content_type: "text/plain"
+        headers: .{
+            "Cache-Control" => "max-age=120"
+            "Content-Disposition" => "inline"
+            "Content-Encoding" => "identity"
+        }
+        if_none_match: "*"
+        content_md5: true
+    }) !!
+    assert(etag.length == 32)
+
+    // Second conditional create must fail with 412
+    let conflict = false
+    c.put_object(bucket, "lock.txt", "second", s3.PutOptions { if_none_match: "*" }) ! {
+        if E is .response && E.status == 412 : conflict = true
+    }
+    assert(conflict)
+
+    // Richer ObjectInfo on HEAD and ranged GET (206 Content-Range total_size)
+    let head = c.head_object(bucket, "lock.txt") !!
+    assert(head.cache_control == "max-age=120")
+    assert(head.content_disposition == "inline")
+    assert(head.content_encoding == "identity")
+    assert(head.total_size == 5)
+
+    let rbuf = ByteBuffer.new()
+    let rinfo = c.get_object_in(bucket, "lock.txt", rbuf, s3.GetOptions { offset: 1, length: 3, if_match: "\"" + etag + "\"" }) !!
+    assert(rbuf.to_string() == "irs")
+    assert(rinfo.size == 3)
+    assert(rinfo.total_size == 5)
+
+    // Mismatched If-Match fails with 412
+    let bad_match = false
+    c.get_object(bucket, "lock.txt", s3.GetOptions { if_match: "\"00000000000000000000000000000000\"" }) ! {
+        if E is .response && E.status == 412 : bad_match = true
+    }
+    assert(bad_match)
+
+    // Flexible checksums (CRC32, CRC32C, SHA256) with sign_payload=false
+    let ucfg = test_config()
+    ucfg.sign_payload = false
+    let uc = s3.Client.new(ucfg) !!
+    defer uc.close()
+    uc.put_object(bucket, "chk-crc32", "hello crc32", s3.PutOptions { checksum: s3.ChecksumAlgorithm.crc32 }) !!
+    uc.put_object(bucket, "chk-crc32c", "hello crc32c", s3.PutOptions { checksum: s3.ChecksumAlgorithm.crc32c }) !!
+    uc.put_object(bucket, "chk-sha256", "hello sha256", s3.PutOptions { checksum: s3.ChecksumAlgorithm.sha256 }) !!
+    assert((uc.get_object(bucket, "chk-crc32") !!) == "hello crc32")
+    assert((uc.get_object(bucket, "chk-crc32c") !!) == "hello crc32c")
+    assert((uc.get_object(bucket, "chk-sha256") !!) == "hello sha256")
+
+    // Object tagging
+    c.put_object_tagging(bucket, "lock.txt", Map[String]{ "env" => "test", "owner" => "ada+team/1" }) !!
+    let tags = c.get_object_tagging(bucket, "lock.txt") !!
+    assert(tags.length == 2)
+    assert((tags.get("env") !? "") == "test")
+    assert((tags.get("owner") !? "") == "ada+team/1")
+    c.delete_object_tagging(bucket, "lock.txt") !!
+    assert((c.get_object_tagging(bucket, "lock.txt") !!).length == 0)
+}
+
+test "Advanced: object versioning, list_object_versions, and delete_object_versions" {
+    let c = client()
+    defer c.close()
+    let bucket = "valk-s3-adv-versioning"
+    if c.bucket_exists(bucket) !! {
+        let vp = c.list_object_versions(bucket) !!
+        let ids = Array[s3.ObjectIdentifier]{}
+        each vp.versions as v : ids.append(s3.ObjectIdentifier { key: v.key, version_id: v.version_id })
+        each vp.delete_markers as m : ids.append(s3.ObjectIdentifier { key: m.key, version_id: m.version_id })
+        if ids.length > 0 : c.delete_object_versions(bucket, ids) !!
+    } else {
+        c.create_bucket(bucket) !!
+    }
+
+    c.put_bucket_versioning(bucket, "Enabled") !!
+    assert((c.get_bucket_versioning(bucket) !!) == "Enabled")
+
+    c.put_object(bucket, "doc.txt", "version-1") !!
+    let h1 = c.head_object(bucket, "doc.txt") !!
+    assert(h1.version_id.length > 0)
+
+    c.put_object(bucket, "doc.txt", "version-2") !!
+    let h2 = c.head_object(bucket, "doc.txt") !!
+    assert(h2.version_id.length > 0 && h2.version_id != h1.version_id)
+
+    assert((c.get_object(bucket, "doc.txt", s3.GetOptions { version_id: h1.version_id }) !!) == "version-1")
+    assert((c.get_object(bucket, "doc.txt", s3.GetOptions { version_id: h2.version_id }) !!) == "version-2")
+
+    let versions = c.list_object_versions(bucket) !!
+    assert(versions.versions.length == 2)
+
+    // Delete latest creates a delete marker
+    c.delete_object(bucket, "doc.txt") !!
+    let after_del = c.list_object_versions(bucket) !!
+    assert(after_del.delete_markers.length == 1)
+
+    // Clean up every version and delete marker
+    let cleanup = Array[s3.ObjectIdentifier]{}
+    each after_del.versions as v : cleanup.append(s3.ObjectIdentifier { key: v.key, version_id: v.version_id })
+    each after_del.delete_markers as m : cleanup.append(s3.ObjectIdentifier { key: m.key, version_id: m.version_id })
+    let fails = c.delete_object_versions(bucket, cleanup) !!
+    assert(fails.length == 0)
+    c.delete_bucket(bucket) !!
+}
+
+test "Advanced: credential rotation, presign_url with headers/query, head_bucket, list_buckets_info, objects_with" {
+    let cfg = test_config()
+    cfg.secret_key = "wrong-secret"
+    let c = s3.Client.new(cfg) !!
+    defer c.close()
+
+    // Fails with wrong credentials
+    let denied = false
+    c.list_buckets() ! if E is .access_denied : denied = true
+    assert(denied)
+
+    // Rotate credentials on the same Client
+    c.set_credentials(TEST_USER, TEST_PASSWORD) !!
+    let bucket = fresh_bucket(c, "adv-ergonomics")
+    let binfo = c.head_bucket(bucket) !!
+    assert(binfo.name == bucket)
+
+    let all_buckets = c.list_buckets_info() !!
+    let found_bucket = false
+    each all_buckets as b {
+        if b.name == bucket && b.creation_date.length > 0 : found_bucket = true
+    }
+    assert(found_bucket)
+
+    // objects_with with start_after and max_keys
+    c.put_object(bucket, "a", "1") !!
+    c.put_object(bucket, "b", "2") !!
+    c.put_object(bucket, "c", "3") !!
+    let iter = c.objects_with(bucket, s3.ListOptions { start_after: "a", max_keys: 1 })
+    let keys = Array[String]{}
+    while true {
+        let obj = iter.next() !!
+        if !isset(obj) : break
+        keys.append(obj.key)
+    }
+    assert(keys.join(",") == "b,c")
+
+    // presign_url with response overrides, signed headers, presign_head, presign_delete
+    let dl_url = c.presign_url("GET", bucket, "a", s3.PresignOptions {
+        expires_seconds: 600
+        response_content_disposition: "attachment; filename=a.txt"
+        response_content_type: "text/csv"
+    }) !!
+    let dl = http.get(dl_url) !!
+    assert(dl.status == 200)
+    assert(dl.body == "1")
+    assert((dl.headers.get("content-type") !? "") == "text/csv")
+    assert((dl.headers.get("content-disposition") !? "").contains("a.txt"))
+
+    let put_url = c.presign_url("PUT", bucket, "signed-ct.json", s3.PresignOptions {
+        expires_seconds: 600
+        content_type: "application/json"
+    }) !!
+    let ok_headers = http.Headers.new()
+    ok_headers.set("Content-Type", "application/json")
+    let ok_put = http.request("PUT", put_url, http.Options { body: "{\"ok\":true}", headers: ok_headers }) !!
+    assert(ok_put.status == 200)
+
+    let bad_headers = http.Headers.new()
+    bad_headers.set("Content-Type", "text/plain")
+    let bad_put = http.request("PUT", put_url, http.Options { body: "nope", headers: bad_headers }) !!
+    assert(bad_put.status == 403)
+
+    let head_url = c.presign_head(bucket, "signed-ct.json", 600) !!
+    let head_res = http.request("HEAD", head_url) !!
+    assert(head_res.status == 200)
+
+    let del_url = c.presign_delete(bucket, "signed-ct.json", 600) !!
+    let del_res = http.request("DELETE", del_url) !!
+    assert(del_res.status == 204 || del_res.status == 200)
+    assert(!(c.object_exists(bucket, "signed-ct.json") !!))
+}

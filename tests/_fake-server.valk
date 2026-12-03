@@ -16,6 +16,8 @@ class FakeServer {
     port: u16
     responses: Array[FakeResponse] (.{})
     requests: Array[String] (.{}) // method and target of each request
+    request_heads: Array[String] (.{})
+    request_bodies: Array[String] (.{})
 
     fn reply(status: u16, body: String ("")) FakeServer {
         this.responses.append(FakeResponse { status: status, body: body })
@@ -42,9 +44,11 @@ fn fake_server() FakeServer {
 fn serve(fake: FakeServer) bool {
     each fake.responses as res {
         let con = fake.listener.accept(5000) ! return false
-        let request = read_request(con) ! return false
-        let first_line = request.split("\r\n").get(0) !? ""
+        let head, body = read_request(con) ! return false
+        let first_line = head.split("\r\n").get(0) !? ""
         fake.requests.append(first_line.range(0, first_line.length - 9))
+        fake.request_heads.append(head)
+        fake.request_bodies.append(body)
         let out = ByteBuffer.new()
         out.write("HTTP/1.1 %{res.status} X\r\nConnection: close\r\nContent-Length: %{res.body.length}\r\n")
         each res.headers as v, k : out.write(k + ": " + v + "\r\n")
@@ -57,7 +61,7 @@ fn serve(fake: FakeServer) bool {
 }
 
 // The head, then a body of Content-Length bytes
-fn read_request(con: net.TcpConnection) String !io.IoError {
+fn read_request(con: net.TcpConnection) (String, String) !io.IoError {
     let buf = ByteBuffer.new()
     let chunk = [u8]{ 0 x 65536 }
     let head_end: uint = 0
@@ -78,5 +82,6 @@ fn read_request(con: net.TcpConnection) String !io.IoError {
         if n == 0 : throw .closed
         buf.write(chunk.view(0, n))
     }
-    return head
+    let body = length > 0 ? buf.range(head_end + 4, length) : ""
+    return (head, body)
 }

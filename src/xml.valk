@@ -1,6 +1,9 @@
 // Just enough XML for S3 answers: elements, text, entities and CDATA. Attributes, comments,
 // declarations and namespace prefixes are skipped.
 
+value XML_MAX_DEPTH (64)
+value XML_MAX_NODES (100_000)
+
 class XmlNode {
     name: String
     text: String ("")
@@ -40,6 +43,7 @@ fn parse_xml(text: String) XmlNode !Error {
     let text_buf = ByteBuffer.new(64)
     let len = text.length
     let pos: uint = 0
+    let nodes: uint = 0
     while pos < len {
         let ch = text[pos]
         if ch != '<' {
@@ -49,25 +53,25 @@ fn parse_xml(text: String) XmlNode !Error {
             continue
         }
         if starts_at(text, pos, "<?") {
-            pos = skip_past(text, "?>", pos) !>
+            pos = skip_past(text, "?>", pos + 2) !>
             continue
         }
         if starts_at(text, pos, "<!--") {
-            pos = skip_past(text, "-->", pos) !>
+            pos = skip_past(text, "-->", pos + 4) !>
             continue
         }
         if starts_at(text, pos, "<![CDATA[") {
-            let end = text.index_of("]]>", pos) ! xml_error("unterminated CDATA")
-            text_buf.write(text.view(pos + 9, end - pos - 9))
+            let end = text.index_of("]]>", pos + 9) ! xml_error("unterminated CDATA")
+            if stack.length > 0 : text_buf.write(text.view(pos + 9, end - pos - 9))
             pos = end + 3
             continue
         }
         if starts_at(text, pos, "<!") {
-            pos = skip_past(text, ">", pos) !>
+            pos = skip_past(text, ">", pos + 2) !>
             continue
         }
         if starts_at(text, pos, "</") {
-            let end = text.index_of_byte('>', pos) ! xml_error("unterminated closing tag")
+            let end = text.index_of_byte('>', pos + 2) ! xml_error("unterminated closing tag")
             let name = local_name(text.range(pos + 2, end - pos - 2).trim())
             let node = stack.pop_last() ! xml_error("closing tag without an opening tag")
             if node.name != name : xml_error("'" + name + "' closes '" + node.name + "'")
@@ -98,7 +102,9 @@ fn parse_xml(text: String) XmlNode !Error {
             p++
         }
         if p >= len : xml_error("unterminated tag")
-        let self_closing = text[p - 1] == '/'
+        let self_closing = p > pos + 1 && text[p - 1] == '/'
+        nodes++
+        if nodes > XML_MAX_NODES : xml_error("too many XML elements")
         let node = XmlNode { name: name }
         text_buf.clear()
         let parent = stack.last() !? null
@@ -108,7 +114,10 @@ fn parse_xml(text: String) XmlNode !Error {
             if isset(root) : xml_error("more than one root element")
             root = node
         }
-        if !self_closing : stack.append(node)
+        if !self_closing {
+            if stack.length >= XML_MAX_DEPTH : xml_error("XML nesting is too deep")
+            stack.append(node)
+        }
         pos = p + 1
     }
     if stack.length > 0 : xml_error("unterminated element '" + (stack.last() !? XmlNode { name: "" }).name + "'")
@@ -150,9 +159,11 @@ fn decode_entities(text: String, from: uint, to: uint, out: ByteBuffer) !Error {
         } else if entity == "apos" {
             out.write_byte('\'')
         } else if entity.starts_with("#x") {
-            write_utf8(out, entity.range(2, entity.length - 2).hex_to_uint() ! xml_error("bad character reference"))
+            let cp = entity.range(2, entity.length - 2).hex_to_uint() ! xml_error("bad character reference")
+            write_utf8(out, cp) !>
         } else if entity.starts_with("#") {
-            write_utf8(out, entity.range(1, entity.length - 1).to_uint() ! xml_error("bad character reference"))
+            let cp = entity.range(1, entity.length - 1).to_uint() ! xml_error("bad character reference")
+            write_utf8(out, cp) !>
         } else {
             xml_error("unknown entity '&" + entity + ";'")
         }
@@ -160,7 +171,10 @@ fn decode_entities(text: String, from: uint, to: uint, out: ByteBuffer) !Error {
     }
 }
 
-fn write_utf8(out: ByteBuffer, cp: uint) {
+fn write_utf8(out: ByteBuffer, cp: uint) !Error {
+    if cp == 0 || (cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF {
+        xml_error("invalid character reference")
+    }
     if cp < 0x80 {
         out.write_byte(cp.to(u8))
     } else if cp < 0x800 {

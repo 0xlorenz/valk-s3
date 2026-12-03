@@ -2,6 +2,7 @@
 // it hashes large bodies far faster than a hash written in valk
 
 use valk.crypto
+use valk.compress
 
 #if OS == "win"
 link "libcrypto"
@@ -36,4 +37,67 @@ extern fn EVP_sha256() EVP_MD;
     if !ok : return crypto.hash_hex(data, crypto.HashAlgorithm.sha256)
     let raw: local &[u8] = &digest
     return crypto.hex_encode(raw)
+}
+
+fn sha256_base64(data: local &[u8]) String {
+    @unsafe
+    let ctx = EVP_MD_CTX_new()
+    if !isset(ctx) : return crypto.base64_encode(crypto.hash(data, crypto.HashAlgorithm.sha256))
+    let digest: [u8 x 32] = @undefined
+    let ok = EVP_DigestInit_ex(ctx, EVP_sha256(), null) == 1
+    if ok && data.length > 0 : ok = EVP_DigestUpdate(ctx, data.data, data.length) == 1
+    if ok : ok = EVP_DigestFinal_ex(ctx, @ref(digest), null) == 1
+    EVP_MD_CTX_free(ctx)
+    if !ok : return crypto.base64_encode(crypto.hash(data, crypto.HashAlgorithm.sha256))
+    let raw: local &[u8] = &digest
+    return crypto.base64_encode(raw)
+}
+
+fn md5_base64(data: local &[u8]) String {
+    return crypto.base64_encode(crypto.hash(data, crypto.HashAlgorithm.md5))
+}
+
+fn u32_be_base64(v: u32) String {
+    let bytes: [u8 x 4] = {
+        ((v >> 24) & 0xff).to(u8),
+        ((v >> 16) & 0xff).to(u8),
+        ((v >> 8) & 0xff).to(u8),
+        (v & 0xff).to(u8)
+    }
+    let raw: local &[u8] = &bytes
+    return crypto.base64_encode(raw)
+}
+
+fn crc32_base64(data: local &[u8]) String {
+    return u32_be_base64(compress.crc32(data))
+}
+
+@shared crc32c_table: [u32 x 256] (crc32c_make_table())
+
+fn crc32c_make_table() [u32 x 256] {
+    let table: [u32 x 256] = @undefined
+    let i: uint = 0
+    while i < 256 {
+        let c = i.to(u32)
+        let k: uint = 0
+        while k < 8 {
+            c = (c & 1) != 0 ? 0x82f63b78 ^ (c >> 1) : c >> 1
+            k++
+        }
+        table[i] = c
+        i++
+    }
+    return table
+}
+
+fn crc32c(data: local &[u8], crc: u32 (0)) u32 {
+    let c = crc ^ 0xffffffff
+    each data as b {
+        c = crc32c_table[((c ^ b.to(u32)) & 0xff).to(uint)] ^ (c >> 8)
+    }
+    return c ^ 0xffffffff
+}
+
+fn crc32c_base64(data: local &[u8]) String {
+    return u32_be_base64(crc32c(data))
 }

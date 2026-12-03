@@ -2,10 +2,21 @@ use valk.http
 use valk.url
 use valk.io
 use valk.time
+use valk.random
 
 // Bytes of a streamed download held back until the status is known, so an error answer
 // never reaches the caller's writer
 value HOLD_LIMIT (64 * 1024)
+// Bounds on multipart and ranged operations
+value MIN_PART_SIZE (5 * 1024 * 1024)
+value MAX_PART_SIZE (5 * 1024 * 1024 * 1024)
+value MAX_PARTS (10000)
+value MAX_OBJECT_SIZE (5 * 1024 * 1024 * 1024 * 1024)
+value MIN_DOWNLOAD_PART_SIZE (1024)
+// Maximum response body size for control-plane/XML calls (object downloads set 0 = unlimited)
+value DEFAULT_MAX_CONTROL_RESPONSE_SIZE (16 * 1024 * 1024)
+// Cap honored Retry-After header at 60 seconds
+value MAX_RETRY_AFTER_MS (60_000)
 
 // One request before it is signed
 class Request {
@@ -16,6 +27,7 @@ class Request {
     headers: Map[String] (.{})
     body: String ("")
     output: ?io.Writer (null)
+    max_response_bytes: uint (DEFAULT_MAX_CONTROL_RESPONSE_SIZE)
 }
 
 /// A connection to an S3-compatible service.
@@ -35,19 +47,38 @@ class Request {
     scheme: String
     host: String
 
-    /// Returns a client for `config`. Throws `invalid` when the endpoint is not an `http` or
-    /// `https` URL.
+    /// Returns a client for `config`. Throws `invalid` when the endpoint, region, credentials,
+    /// or part-size settings cannot be used.
     + static fn new(config: Config) Client !Error {
+        validate_region(config.region) !>
+        validate_credentials(config.access_key, config.secret_key, config.session_token) !>
         let endpoint = config.endpoint.bytes > 0 ? config.endpoint : "https://s3." + config.region + ".amazonaws.com"
         let u = url.parse(endpoint)
         if (u.scheme != "http" && u.scheme != "https") || u.host.bytes == 0 {
             throw .invalid("The endpoint '" + endpoint + "' is not an http or https URL")
         }
-        if config.part_size < 5 * 1024 * 1024 {
-            throw .invalid("The part size must be at least 5 MiB")
+        if u.user.bytes > 0 || u.password.bytes > 0 {
+            throw .invalid("The endpoint '" + endpoint + "' must not include userinfo")
+        }
+        if (u.path.bytes > 0 && u.path != "/") || u.query.bytes > 0 || u.fragment.bytes > 0 {
+            throw .invalid("The endpoint '" + endpoint + "' must not include a path, query, or fragment")
+        }
+        let port = u.port
+        if isset(port) && (port == 0 || port > 65535) {
+            throw .invalid("The endpoint port is out of range")
+        }
+        if config.part_size < MIN_PART_SIZE || config.part_size > MAX_PART_SIZE {
+            throw .invalid("The part size must be between 5 MiB and 5 GiB")
+        }
+        if config.multipart_threshold > MAX_PART_SIZE {
+            throw .invalid("The multipart threshold must be at most 5 GiB")
+        }
+        if config.download_part_size < MIN_DOWNLOAD_PART_SIZE || config.download_part_size > MAX_PART_SIZE {
+            throw .invalid("The download part size must be between 1 KiB and 5 GiB")
         }
         let web = http.Client.new()
-        web.max_idle_per_host = config.upload_concurrency > 4 ? config.upload_concurrency : 4
+        let idle = config.upload_concurrency > config.download_concurrency ? config.upload_concurrency : config.download_concurrency
+        web.max_idle_per_host = idle > 4 ? idle : 4
         return Client {
             config: config
             web: web
@@ -60,6 +91,18 @@ class Request {
             scheme: u.scheme
             host: u.host_with_port()
         }
+    }
+
+    /// Replaces the credentials used to sign future requests without dropping the client's
+    /// connection pool. Pass empty strings for all three to send requests unsigned.
+    + fn set_credentials(access_key: String, secret_key: String, session_token: String ("")) !Error {
+        validate_credentials(access_key, secret_key, session_token) !>
+        this.config.access_key = access_key
+        this.config.secret_key = secret_key
+        this.config.session_token = session_token
+        this.signer.access_key = access_key
+        this.signer.secret_key = secret_key
+        this.signer.session_token = session_token
     }
 
     /// Returns this same client: it is a handle to connections, which cannot be copied. Lets
@@ -83,13 +126,19 @@ class Request {
         return (bucket + "." + this.host, "/" + uri_encode(key, true))
     }
 
-    // Signs and sends a request; any status comes back as a response
+    // Signs and sends a request; any status comes back as a response.
+    // Builds a fresh header map per attempt so retries never sign stale headers.
     fn send(req: Request) http.ClientResponse !Error {
         let host, path = this.location(req.bucket, req.key)
-        let headers = req.headers
-        headers.set("host", host)
+        let headers = Map[String]{}
+        each req.headers as v, k {
+            if !k.equals_ignore_ascii_case("authorization") {
+                headers.set(k, v)
+            }
+        }
+        set_header_ci(headers, "host", host)
         let hash = req.body.length == 0 ? EMPTY_SHA256 : (this.config.sign_payload ? sha256_hex(req.body) : UNSIGNED_PAYLOAD)
-        headers.set("x-amz-content-sha256", hash)
+        set_header_ci(headers, "x-amz-content-sha256", hash)
         if this.config.access_key.bytes > 0 {
             let auth = this.signer.sign(req.method, path, req.query, headers, hash, time.unix_ms() / 1000)
             headers.set("authorization", auth)
@@ -100,7 +149,7 @@ class Request {
 
         let send_headers = http.Headers.new()
         each headers as v, k {
-            if k != "host" : send_headers.append(k, v)
+            if !k.equals_ignore_ascii_case("host") : send_headers.append(k, v)
         }
         let timeout = this.config.timeout_ms
         let options = http.Options {
@@ -109,17 +158,18 @@ class Request {
             output: req.output
             follow_redirects: false
             decompress: false
-            timeout_ms: 0
+            timeout_ms: this.config.total_timeout_ms
             connect_timeout_ms: timeout
             read_timeout_ms: timeout
             write_timeout_ms: timeout
-            max_response_body_size: 0
+            max_response_body_size: req.max_response_bytes
             verify_tls_cert: this.config.verify_tls
             ca_cert_path: this.config.ca_file
         }
         return this.web.request(req.method, target, options) ! {
             if E.io_error() is .timeout : throw .timeout("%{req.method} %{target} took too long")
             if E is .invalid_request : throw .invalid("%{req.method} %{target}: a header or the key cannot be sent")
+            if E is .response_too_large : throw .protocol("%{req.method} %{target}: response exceeded size limit")
             throw .connection("%{req.method} %{target} failed: %{E}")
         }
     }
@@ -130,13 +180,13 @@ class Request {
         while true {
             let res = this.send(req) ! {
                 if attempt < this.config.retries && (E is .connection || E is .timeout) {
-                    retry_pause(attempt++)
+                    retry_pause(attempt++, "")
                     continue
                 }
                 throw E
             }
-            if (res.status == 500 || res.status == 503) && attempt < this.config.retries {
-                retry_pause(attempt++)
+            if is_retryable_status(res.status) && attempt < this.config.retries {
+                retry_pause(attempt++, res.headers.get("retry-after") !? "")
                 continue
             }
             if res.status < 200 || res.status > 299 : throw_status(res, req)
@@ -145,21 +195,23 @@ class Request {
     }
 
     // A streamed download into `out`; retried like `call` until data reached `out`
-    fn call_into(req: Request, out: io.Writer) http.ClientResponse !Error {
+    fn call_into(req: Request, out: io.Writer, clear_target: ?ByteBuffer (null)) http.ClientResponse !Error {
         let attempt: uint = 0
         while true {
-            let sink = Sink { target: out }
+            let sink = Sink { target: out, clear_target: clear_target }
             req.output = sink
             let res = this.send(req) ! {
+                req.output = null
                 if sink.failed : throw .io("Writing the download failed")
                 if !sink.passing && attempt < this.config.retries && (E is .connection || E is .timeout) {
-                    retry_pause(attempt++)
+                    retry_pause(attempt++, "")
                     continue
                 }
                 throw E
             }
-            if (res.status == 500 || res.status == 503) && attempt < this.config.retries {
-                retry_pause(attempt++)
+            req.output = null
+            if is_retryable_status(res.status) && !sink.passing && attempt < this.config.retries {
+                retry_pause(attempt++, res.headers.get("retry-after") !? "")
                 continue
             }
             if res.status < 200 || res.status > 299 {
@@ -172,9 +224,73 @@ class Request {
     }
 }
 
-// 100 ms, 200 ms, 400 ms, ...
-fn retry_pause(attempt: uint) {
-    time.sleep_ms(100 << (attempt < 6 ? attempt : 6))
+fn validate_region(region: String) !Error {
+    if region.bytes == 0 : throw .invalid("The region is empty")
+    each region as ch {
+        let ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_'
+        if !ok : throw .invalid("The region '" + region + "' contains invalid characters")
+    }
+}
+
+fn validate_credentials(access_key: String, secret_key: String, session_token: String) !Error {
+    let has_access = access_key.bytes > 0
+    let has_secret = secret_key.bytes > 0
+    if has_access != has_secret {
+        throw .invalid("Both access_key and secret_key must be set together")
+    }
+    if session_token.bytes > 0 && !has_access {
+        throw .invalid("session_token requires access_key and secret_key")
+    }
+}
+
+fn validate_bucket(bucket: String) !Error {
+    let len = bucket.bytes
+    if len == 0 : throw .invalid("The bucket name is empty")
+    if len > 63 : throw .invalid("The bucket name is too long (at most 63 characters)")
+    let first = bucket[0]
+    let last = bucket[len - 1]
+    if !is_bucket_alnum(first) || !is_bucket_alnum(last) {
+        throw .invalid("The bucket name '" + bucket + "' must start and end with a lowercase letter or digit")
+    }
+    let prev_dot = false
+    each bucket as ch {
+        if !is_bucket_alnum(ch) && ch != '-' && ch != '.' {
+            throw .invalid("The bucket name '" + bucket + "' contains invalid characters")
+        }
+        if ch == '.' {
+            if prev_dot : throw .invalid("The bucket name '" + bucket + "' must not contain '..'")
+            prev_dot = true
+        } else {
+            prev_dot = false
+        }
+    }
+}
+
+fn is_bucket_alnum(ch: u8) bool {
+    return (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')
+}
+
+fn is_retryable_status(status: u16) bool {
+    return status == 408 || status == 429 || status == 500 || status == 502 || status == 503 || status == 504
+}
+
+// Honors numeric `Retry-After` (capped at 60 s), otherwise jittered exponential backoff:
+// [50..100] ms, [100..200] ms, [200..400] ms, ..., [3200..6400] ms
+fn retry_pause(attempt: uint, retry_after: String) {
+    let trimmed = retry_after.trim()
+    if trimmed.bytes > 0 {
+        let secs = trimmed.to_uint() !? uint.$max
+        if secs != uint.$max {
+            let ms = secs > MAX_RETRY_AFTER_MS / 1000 ? MAX_RETRY_AFTER_MS : secs * 1000
+            if ms > 0 : time.sleep_ms(ms)
+            return
+        }
+    }
+    let shift: uint = attempt < 6 ? attempt : 6
+    let base: uint = 100 << shift
+    let half = base / 2
+    let jitter = random.below(half + 1)
+    time.sleep_ms(half + jitter)
 }
 
 // Throws the error an S3 error answer describes
@@ -218,6 +334,7 @@ fn throw_s3(code: String, message: String, status: u16, request_id: String, req:
 // Holds the start of a download back until it is clear the answer is not an error
 class Sink is io.Writer {
     target: io.Writer
+    clear_target: ?ByteBuffer (null)
     held: ByteBuffer (.new())
     passing: bool (false)
     failed: bool (false)
@@ -226,7 +343,7 @@ class Sink is io.Writer {
         if !this.passing {
             this.held.write(data)
             if this.held.length < HOLD_LIMIT : return data.length
-            this.passing = true
+            this.begin_passing()
             this.write_out(this.held) !>
             this.held.clear()
             return data.length
@@ -237,9 +354,15 @@ class Sink is io.Writer {
 
     fn finish() !io.IoError {
         if this.passing : return
-        this.passing = true
+        this.begin_passing()
         this.write_out(this.held) !>
         this.held.clear()
+    }
+
+    fn begin_passing() {
+        this.passing = true
+        let ct = this.clear_target
+        if isset(ct) : ct.clear()
     }
 
     fn write_out(data: local &[u8]) !io.IoError {

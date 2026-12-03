@@ -1,4 +1,5 @@
 use valk.crypto
+use valk.io
 
 value ALGORITHM ("AWS4-HMAC-SHA256")
 /// The payload hash of a request whose body is not signed.
@@ -27,6 +28,7 @@ class Pair {
     + region: String ("us-east-1")
     + service: String ("s3")
     - key_scope: String ("")
+    - key_secret: String ("")
     - key: String ("")
 
     /// Returns the `Authorization` header value for a request.
@@ -38,20 +40,31 @@ class Pair {
     /// `UNSIGNED_PAYLOAD`.
     + fn sign(method: String, path: String, query: ?Map[String], headers: Map[String], payload_hash: String, unix_seconds: uint) String {
         let date = amz_date(unix_seconds)
-        headers.set("x-amz-date", date)
-        if this.session_token.bytes > 0 : headers.set("x-amz-security-token", this.session_token)
-        let signed = signed_header_names(headers)
-        let canonical = this.canonical_request(method, path, query, headers, payload_hash)
+        set_header_ci(headers, "x-amz-date", date)
+        if this.session_token.bytes > 0 : set_header_ci(headers, "x-amz-security-token", this.session_token)
+        let sorted = sorted_headers(headers)
+        let signed = join_signed_headers(sorted)
+        let canonical = canonical_request_sorted(method, path, query, sorted, signed, payload_hash)
         let signature = this.signature(date, canonical)
         return ALGORITHM + " Credential=" + this.access_key + "/" + this.scope(date) + ", SignedHeaders=" + signed + ", Signature=" + signature
     }
 
     /// Returns the query string of a presigned URL, signature included, without the `?`.
     ///
-    /// Only `host` is signed, so whoever holds the URL may send any other header with it.
-    /// `query` holds parameters of the request itself, such as `response-content-type`.
-    + fn presign(method: String, host: String, path: String, query: ?Map[String], expires_seconds: uint, unix_seconds: uint) String {
+    /// By default only `host` is signed, so whoever holds the URL may send any other header
+    /// with it. Pass `headers` to require specific headers (such as `content-type` or
+    /// `content-md5`) to match when the URL is used. `query` holds parameters of the request
+    /// itself, such as `response-content-type`.
+    + fn presign(method: String, host: String, path: String, query: ?Map[String], expires_seconds: uint, unix_seconds: uint, headers: ?Map[String] (null)) String {
         let date = amz_date(unix_seconds)
+        let sign_headers = Map[String]{}
+        if isset(headers) {
+            each headers as v, k : sign_headers.set(k, v)
+        }
+        set_header_ci(sign_headers, "host", host)
+        let sorted = sorted_headers(sign_headers)
+        let signed = join_signed_headers(sorted)
+
         let params = Map[String]{}
         if isset(query) {
             each query as v, k : params.set(k, v)
@@ -60,10 +73,10 @@ class Pair {
         params.set("X-Amz-Credential", this.access_key + "/" + this.scope(date))
         params.set("X-Amz-Date", date)
         params.set("X-Amz-Expires", expires_seconds.to_string())
-        params.set("X-Amz-SignedHeaders", "host")
+        params.set("X-Amz-SignedHeaders", signed)
         if this.session_token.bytes > 0 : params.set("X-Amz-Security-Token", this.session_token)
-        let headers = Map[String]{ "host" => host }
-        let canonical = this.canonical_request(method, path, params, headers, UNSIGNED_PAYLOAD)
+
+        let canonical = canonical_request_sorted(method, path, params, sorted, signed, UNSIGNED_PAYLOAD)
         let signature = this.signature(date, canonical)
         return canonical_query(params) + "&X-Amz-Signature=" + signature
     }
@@ -71,24 +84,9 @@ class Pair {
     /// Returns the canonical request the signature is computed over; for comparing with what a
     /// server reports when it rejects a signature.
     + fn canonical_request(method: String, path: String, query: ?Map[String], headers: Map[String], payload_hash: String) String {
-        let out = ByteBuffer.new(256)
-        out.write(method)
-        out.write_byte('\n')
-        out.write(path.bytes > 0 ? path : "/")
-        out.write_byte('\n')
-        if isset(query) : out.write(canonical_query(query))
-        out.write_byte('\n')
-        each sorted_headers(headers) as h {
-            out.write(h.name)
-            out.write_byte(':')
-            out.write(h.value)
-            out.write_byte('\n')
-        }
-        out.write_byte('\n')
-        out.write(signed_header_names(headers))
-        out.write_byte('\n')
-        out.write(payload_hash)
-        return out.to_string()
+        let sorted = sorted_headers(headers)
+        let signed = join_signed_headers(sorted)
+        return canonical_request_sorted(method, path, query, sorted, signed, payload_hash)
     }
 
     - fn scope(date: String) String {
@@ -101,18 +99,52 @@ class Pair {
         return crypto.Hmac.sign_hex(to_sign, crypto.HashAlgorithm.sha256, this.signing_key(scope))
     }
 
-    // The derived key only changes with the day, so it is kept
+    // The derived key only changes with the day, region, service, or secret key
     - fn signing_key(scope: String) String {
-        if scope == this.key_scope : return this.key
+        if scope == this.key_scope && this.secret_key == this.key_secret : return this.key
         let alg = crypto.HashAlgorithm.sha256
         let k = crypto.Hmac.sign(scope.range(0, 8), alg, "AWS4" + this.secret_key)
         k = crypto.Hmac.sign(this.region, alg, k)
         k = crypto.Hmac.sign(this.service, alg, k)
         k = crypto.Hmac.sign("aws4_request", alg, k)
         this.key_scope = scope
+        this.key_secret = this.secret_key
         this.key = k
         return k
     }
+}
+
+fn canonical_request_sorted(method: String, path: String, query: ?Map[String], sorted: Array[Pair], signed: String, payload_hash: String) String {
+    let out = ByteBuffer.new(256)
+    out.write(method)
+    out.write_byte('\n')
+    out.write(path.bytes > 0 ? path : "/")
+    out.write_byte('\n')
+    if isset(query) : out.write(canonical_query(query))
+    out.write_byte('\n')
+    each sorted as h {
+        out.write(h.name)
+        out.write_byte(':')
+        out.write(h.value)
+        out.write_byte('\n')
+    }
+    out.write_byte('\n')
+    out.write(signed)
+    out.write_byte('\n')
+    out.write(payload_hash)
+    return out.into_string()
+}
+
+// Replaces any existing header whose lowercase name matches `lower_name`
+fn set_header_ci(headers: Map[String], lower_name: String, value: String) {
+    let to_remove = Array[String]{}
+    each headers as _, k {
+        if k != lower_name && k.equals_ignore_ascii_case(lower_name) {
+            to_remove.append(k)
+        }
+    }
+    each to_remove as k : headers.remove(k)
+    headers.set(lower_name, value)
 }
 
 /// Returns `text` percent-encoded the way AWS signatures expect: everything but `A-Z a-z 0-9
@@ -126,9 +158,73 @@ class Pair {
         }
     }
     if clean : return text
-    let hex = "0123456789ABCDEF"
     let out = ByteBuffer.new(text.bytes + 16)
-    each text as ch {
+    uri_encode_buf(text, out, keep_slash)
+    return out.into_string()
+}
+
+/// Writes `data` percent-encoded as `uri_encode` does into `out`, without allocating when `out`
+/// is a `ByteBuffer` with enough capacity, and returns the number of bytes written.
++ fn uri_encode_into(data: local &[u8], out: io.Writer, keep_slash: bool (false)) uint !io.IoError {
+    match out {
+        ByteBuffer as buf => {
+            let before = buf.length
+            uri_encode_buf(data, buf, keep_slash)
+            return buf.length - before
+        }
+        default => {
+            let hex = "0123456789ABCDEF"
+            let chunk: [u8 x 256] = @undefined
+            let pos: uint = 0
+            let total: uint = 0
+            each data as ch {
+                if pos + 3 > 256 {
+                    let s: local &[u8] = &chunk
+                    io.write_all(out, s.view(0, pos)) !>
+                    total += pos
+                    pos = 0
+                }
+                if is_unreserved(ch) || (keep_slash && ch == '/') {
+                    chunk[pos++] = ch
+                } else {
+                    chunk[pos++] = '%'
+                    chunk[pos++] = hex[ch >> 4]
+                    chunk[pos++] = hex[ch & 15]
+                }
+            }
+            if pos > 0 {
+                let s: local &[u8] = &chunk
+                io.write_all(out, s.view(0, pos)) !>
+                total += pos
+            }
+            return total
+        }
+    }
+}
+
+/// Writes `data` percent-encoded as `uri_encode` does into the fixed slice `out` without
+/// allocating, and returns the number of bytes written. Throws `invalid` when `out` is too small.
++ fn uri_encode_in(data: local &[u8], out: local mut &[u8], keep_slash: bool (false)) uint !Error {
+    let hex = "0123456789ABCDEF"
+    let pos: uint = 0
+    each data as ch {
+        if is_unreserved(ch) || (keep_slash && ch == '/') {
+            if pos >= out.length : throw .invalid("The output buffer is too small for URI encoding")
+            out[pos++] = ch
+        } else {
+            if out.length - pos < 3 : throw .invalid("The output buffer is too small for URI encoding")
+            out[pos++] = '%'
+            out[pos++] = hex[ch >> 4]
+            out[pos++] = hex[ch & 15]
+        }
+    }
+    return pos
+}
+
+fn uri_encode_buf(data: local &[u8], out: ByteBuffer, keep_slash: bool (false)) {
+    let hex = "0123456789ABCDEF"
+    out.reserve(data.length)
+    each data as ch {
         if is_unreserved(ch) || (keep_slash && ch == '/') {
             out.write_byte(ch)
         } else {
@@ -137,7 +233,6 @@ class Pair {
             out.write_byte(hex[ch & 15])
         }
     }
-    return out.to_string()
 }
 
 fn is_unreserved(ch: u8) bool {
@@ -168,7 +263,7 @@ fn is_unreserved(ch: u8) bool {
     pad(out, secs / 60 % 60, 2)
     pad(out, secs % 60, 2)
     out.write_byte('Z')
-    return out.to_string()
+    return out.into_string()
 }
 
 fn pad(out: ByteBuffer, v: uint, width: uint) {
@@ -201,23 +296,36 @@ fn pad(out: ByteBuffer, v: uint, width: uint) {
         out.write_byte('=')
         out.write(p.value)
     }
-    return out.to_string()
+    return out.into_string()
 }
 
+// Lowercases header names, canonicalizes values, sorts by name, and folds duplicate names with ','
 fn sorted_headers(headers: Map[String]) Array[Pair] {
-    let pairs = Array[Pair]{}
-    each headers as v, k : pairs.append(Pair { name: k.lower(), value: canonical_header_value(v) })
-    pairs.sort(fn(a: Pair, b: Pair) bool { return a.name > b.name })
-    return pairs
+    let raw = Array[Pair]{}
+    each headers as v, k : raw.append(Pair { name: k.lower(), value: canonical_header_value(v) })
+    raw.sort(fn(a: Pair, b: Pair) bool {
+        if a.name == b.name : return a.value > b.value
+        return a.name > b.name
+    })
+    let folded = Array[Pair]{}
+    each raw as p {
+        let prev = folded.last() !? null
+        if isset(prev) && prev.name == p.name {
+            prev.value = prev.value + "," + p.value
+        } else {
+            folded.append(p)
+        }
+    }
+    return folded
 }
 
-fn signed_header_names(headers: Map[String]) String {
+fn join_signed_headers(sorted: Array[Pair]) String {
     let out = ByteBuffer.new(64)
-    each sorted_headers(headers) as h, i {
+    each sorted as h, i {
         if i > 0 : out.write_byte(';')
         out.write(h.name)
     }
-    return out.to_string()
+    return out.into_string()
 }
 
 // Trimmed, with runs of spaces inside collapsed to one
@@ -235,5 +343,5 @@ fn canonical_header_value(value: String) String {
         }
         out.write_byte(ch)
     }
-    return out.to_string()
+    return out.into_string()
 }

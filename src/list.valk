@@ -1,6 +1,8 @@
 extend Client {
     /// Returns one page of the keys in `bucket`, at most 1000 (ListObjectsV2).
     ///
+    /// Uses `encoding-type=url` so keys containing XML-unsafe characters round-trip losslessly.
+    ///
     /// ```valk
     /// let options = s3.ListOptions { prefix: "photos/" }
     /// while true {
@@ -11,9 +13,9 @@ extend Client {
     /// }
     /// ```
     + fn list_objects(bucket: String, options: ?ListOptions (null)) ListPage !Error {
-        check_names(bucket, "-") !>
+        validate_bucket(bucket) !>
         let o = options ?? ListOptions {}
-        let query = Map[String]{ "list-type" => "2" }
+        let query = Map[String]{ "list-type" => "2", "encoding-type" => "url" }
         if o.prefix.length > 0 : query.set("prefix", o.prefix)
         if o.delimiter.length > 0 : query.set("delimiter", o.delimiter)
         if o.max_keys != 1000 : query.set("max-keys", o.max_keys.to_string())
@@ -21,21 +23,24 @@ extend Client {
         if o.start_after.length > 0 : query.set("start-after", o.start_after)
         let res = this.call(Request { method: "GET", bucket: bucket, query: query }) !>
         let root = parse_xml(res.body) !>
+        let encoded = root.text_of("EncodingType") == "url"
         let page = ListPage {
             truncated: root.text_of("IsTruncated") == "true"
             next_token: root.text_of("NextContinuationToken")
         }
         each root.children as node {
             if node.name == "Contents" {
+                let sz = node.text_of("Size").to_uint() !? 0
                 page.objects.append(ObjectInfo {
-                    key: node.text_of("Key")
-                    size: node.text_of("Size").to_uint() !? 0
+                    key: decode_xml_text(node.text_of("Key"), encoded)
+                    size: sz
+                    total_size: sz
                     etag: unquote(node.text_of("ETag"))
                     last_modified: node.text_of("LastModified")
                     storage_class: node.text_of("StorageClass")
                 })
             } else if node.name == "CommonPrefixes" {
-                page.prefixes.append(node.text_of("Prefix"))
+                page.prefixes.append(decode_xml_text(node.text_of("Prefix"), encoded))
             }
         }
         // A truncated page without a token would loop forever
@@ -57,6 +62,9 @@ extend Client {
             all.objects.append_many(page.objects)
             all.prefixes.append_many(page.prefixes)
             if !page.truncated : break
+            if page.next_token == options.continuation_token {
+                throw .protocol("The server repeated the same continuation token")
+            }
             options.continuation_token = page.next_token
         }
         return all
@@ -76,9 +84,68 @@ extend Client {
     + fn objects(bucket: String, prefix: String ("")) ObjectIterator {
         return ObjectIterator { client: this, bucket: bucket, options: ListOptions { prefix: prefix } }
     }
+
+    /// Returns an iterator over the objects matching `options` (such as `start_after`,
+    /// `max_keys`, `prefix` or `delimiter`), reading one page at a time.
+    + fn objects_with(bucket: String, options: ListOptions) ObjectIterator {
+        let copy = ListOptions {
+            prefix: options.prefix
+            delimiter: options.delimiter
+            max_keys: options.max_keys
+            continuation_token: options.continuation_token
+            start_after: options.start_after
+        }
+        return ObjectIterator { client: this, bucket: bucket, options: copy }
+    }
+
+    /// Lists object versions and delete markers in `bucket` (`ListObjectVersions`).
+    + fn list_object_versions(bucket: String, options: ?ListVersionsOptions (null)) ListVersionsPage !Error {
+        validate_bucket(bucket) !>
+        let o = options ?? ListVersionsOptions {}
+        let query = Map[String]{ "versions" => "", "encoding-type" => "url" }
+        if o.prefix.length > 0 : query.set("prefix", o.prefix)
+        if o.delimiter.length > 0 : query.set("delimiter", o.delimiter)
+        if o.max_keys != 1000 : query.set("max-keys", o.max_keys.to_string())
+        if o.key_marker.length > 0 : query.set("key-marker", o.key_marker)
+        if o.version_id_marker.length > 0 : query.set("version-id-marker", o.version_id_marker)
+        let res = this.call(Request { method: "GET", bucket: bucket, query: query }) !>
+        let root = parse_xml(res.body) !>
+        let encoded = root.text_of("EncodingType") == "url"
+        let page = ListVersionsPage {
+            truncated: root.text_of("IsTruncated") == "true"
+            next_key_marker: decode_xml_text(root.text_of("NextKeyMarker"), encoded)
+            next_version_id_marker: decode_xml_text(root.text_of("NextVersionIdMarker"), encoded)
+        }
+        each root.children as node {
+            if node.name == "Version" {
+                page.versions.append(ObjectVersion {
+                    key: decode_xml_text(node.text_of("Key"), encoded)
+                    version_id: node.text_of("VersionId")
+                    is_latest: node.text_of("IsLatest") == "true"
+                    size: node.text_of("Size").to_uint() !? 0
+                    etag: unquote(node.text_of("ETag"))
+                    last_modified: node.text_of("LastModified")
+                    storage_class: node.text_of("StorageClass")
+                })
+            } else if node.name == "DeleteMarker" {
+                page.delete_markers.append(DeleteMarker {
+                    key: decode_xml_text(node.text_of("Key"), encoded)
+                    version_id: node.text_of("VersionId")
+                    is_latest: node.text_of("IsLatest") == "true"
+                    last_modified: node.text_of("LastModified")
+                })
+            } else if node.name == "CommonPrefixes" {
+                page.prefixes.append(decode_xml_text(node.text_of("Prefix"), encoded))
+            }
+        }
+        if page.truncated && page.next_key_marker.length == 0 {
+            throw .protocol("The server sent a truncated version listing without a key marker")
+        }
+        return page
+    }
 }
 
-/// Walks the objects of a bucket page by page; made by `Client.objects`.
+/// Walks the objects of a bucket page by page; made by `Client.objects` or `Client.objects_with`.
 + class ObjectIterator {
     - client: Client
     - bucket: String
@@ -97,10 +164,15 @@ extend Client {
                 return obj
             }
             if this.done : return null
+            let prev_token = this.options.continuation_token
             let next = this.client.list_objects(this.bucket, this.options) !>
             this.page = next
             this.index = 0
             if next.truncated {
+                if next.next_token == prev_token {
+                    this.done = true
+                    throw .protocol("The server repeated the same continuation token")
+                }
                 this.options.continuation_token = next.next_token
             } else {
                 this.done = true

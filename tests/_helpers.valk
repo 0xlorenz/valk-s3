@@ -21,6 +21,9 @@ fn fresh_bucket(c: s3.Client, name: String) String {
         let keys = Array[String]{}
         each (c.list_all(bucket) !!).objects as obj : keys.append(obj.key)
         if keys.length > 0 : c.delete_objects(bucket, keys) !!
+        each (c.list_multipart_uploads(bucket) !!).uploads as up {
+            c.abort_multipart_upload(bucket, up.key, up.upload_id) _
+        }
     } else {
         c.create_bucket(bucket) !!
     }

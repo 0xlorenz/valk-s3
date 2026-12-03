@@ -2,12 +2,168 @@ use valk.http
 use valk.io
 use valk.fs
 use valk.time
-use valk.crypto
+use valk.mem
+
+// Result of one ranged download task
+class DownloadPartResult {
+    index: uint
+    err: ?Error (null)
+}
+
+// Writes a downloaded range directly into a non-overlapping slice of a ByteBuffer
+class BufferRangeWriter is io.Writer {
+    target: ByteBuffer
+    offset: uint
+    limit: uint
+    written: uint (0)
+
+    + fn write(data: local &[u8]) uint !io.IoError {
+        if data.length == 0 : return 0
+        if this.written > this.limit || data.length > this.limit - this.written : throw .write
+        let dst = this.target.view(this.offset + this.written, data.length)
+        if dst.length != data.length : throw .write
+        mem.copy(data, dst)
+        this.written += data.length
+        return data.length
+    }
+}
+
+class CountingWriter is io.Writer {
+    inner: io.Writer
+    written: uint (0)
+
+    + fn write(data: local &[u8]) uint !io.IoError {
+        let n = this.inner.write(data) !>
+        this.written += n
+        return n
+    }
+}
+
+// Writes a downloaded range directly at a fixed offset in an open file descriptor (pwrite)
+class FileRangeWriter is io.Writer {
+    fd: Fd
+    offset: uint
+    limit: uint
+    written: uint (0)
+
+    + fn write(data: local &[u8]) uint !io.IoError {
+        if data.length == 0 : return 0
+        if this.written > this.limit || data.length > this.limit - this.written : throw .write
+        let remaining = data
+        while remaining.length > 0 {
+            let n = io.write(this.fd, remaining, this.offset + this.written) ! throw .write
+            if n == 0 || n > remaining.length : throw .write
+            this.written += n
+            remaining = remaining.view(n, remaining.length - n)
+        }
+        return data.length
+    }
+}
+
+/// Pull-based reader over an S3 object; implements `io.Reader`, `io.Seeker` and `io.Closer`.
+///
+/// Created by `Client.open_reader`. Fetches chunks on demand with `If-Match` pinned to the
+/// object's ETag so concurrent overwrites fail instead of returning mixed bytes.
++ class ObjectReader is io.Reader, io.Seeker, io.Closer {
+    - client: Client
+    - bucket: String
+    - key: String
+    - version_id: String ("")
+    - extra_headers: Map[String] (.{})
+    /// Metadata of the object (fetched when the reader is opened).
+    ~ info: ObjectInfo
+    /// Byte offset from the start of the readable range.
+    ~ position: uint (0)
+    /// Total readable bytes in this reader's range.
+    ~ length: uint (0)
+    /// The last `s3.Error` if `read` threw `io.IoError.read`.
+    ~ last_error: ?Error (null)
+    /// Whether `close` has been called.
+    ~ closed: bool (false)
+    - start_offset: uint (0)
+    - chunk_size: uint
+    - buf: ByteBuffer (.new(0))
+    - buf_start: uint (0)
+    - buf_pos: uint (0)
+
+    /// Reads up to `out.length` bytes into `out` and returns the number of bytes read, or 0 at EOF.
+    ///
+    /// On S3 or network failure, stores the underlying `s3.Error` in `last_error` and throws `.read`.
+    + fn read(out: local mut &[u8]) uint !io.IoError {
+        if this.closed : throw .closed
+        if out.length == 0 || this.position >= this.length : return 0
+
+        if this.buf_pos >= this.buf.length {
+            let rem = this.length - this.position
+            let want = rem < this.chunk_size ? rem : this.chunk_size
+            let fetch_offset = this.start_offset + this.position
+            let opts = GetOptions {
+                offset: fetch_offset
+                length: want
+                if_match: this.info.etag.length > 0 ? "\"" + this.info.etag + "\"" : ""
+                version_id: this.version_id
+                headers: this.extra_headers
+            }
+            this.buf.clear()
+            this.client.get_object_in_single(this.bucket, this.key, this.buf, opts) ! {
+                this.last_error = E
+                throw .read
+            }
+            this.buf_start = this.position
+            this.buf_pos = 0
+            if this.buf.length == 0 : return 0
+        }
+
+        let avail = this.buf.length - this.buf_pos
+        let n = out.length < avail ? out.length : avail
+        mem.copy(this.buf.view(this.buf_pos, n), out.view(0, n))
+        this.buf_pos += n
+        this.position += n
+        return n
+    }
+
+    /// Moves `position` within the reader's range (`0 ..= length`) and returns the new position.
+    + fn seek(offset: int, from: io.SeekFrom (io.SeekFrom.start)) uint !io.IoError {
+        if this.closed : throw .closed
+        let base: uint = 0
+        if from == io.SeekFrom.current {
+            base = this.position
+        } else if from == io.SeekFrom.end {
+            base = this.length
+        }
+        let target: uint = 0
+        if offset < 0 {
+            let dist = (-(offset + 1)).to(uint) + 1
+            if dist > base : throw .range
+            target = base - dist
+        } else {
+            target = base.checked_add(offset.to(uint)) ! throw .range
+        }
+        if target > this.length : throw .range
+        this.position = target
+        // Keep the buffered chunk when seeking inside it
+        if this.buf.length > 0 && target >= this.buf_start && target <= this.buf_start + this.buf.length {
+            this.buf_pos = target - this.buf_start
+        } else {
+            this.buf.clear()
+            this.buf_pos = 0
+            this.buf_start = target
+        }
+        return target
+    }
+
+    /// Releases the internal buffer and marks the reader closed.
+    + fn close() !io.IoError {
+        if this.closed : return
+        this.closed = true
+        this.buf.release_storage()
+    }
+}
 
 extend Client {
     /// Stores `data` as the object `key` and returns its ETag.
     ///
-    /// Data larger than `Config.multipart_threshold` goes up in parts.
+    /// Data larger than `Config.multipart_threshold` goes up in parts without copying `data`.
     ///
     /// ```valk
     /// client.put_object("my-bucket", "notes/today.txt", "Hello", s3.PutOptions { content_type: "text/plain" }) ! panic(E.message)
@@ -15,9 +171,25 @@ extend Client {
     + fn put_object(bucket: String, key: String, data: String, options: ?PutOptions (null)) String !Error {
         check_names(bucket, key) !>
         if data.length > this.config.multipart_threshold {
-            return this.put_parts(bucket, key, StringReader { data: data }, options, "", this.part_size_for(data.length)) !>
+            let part_size = this.part_size_for(data.length) !>
+            return this.put_parts_string(bucket, key, data, options, "", part_size) !>
         }
         return this.put_single(bucket, key, data, options, "") !>
+    }
+
+    /// Stores raw bytes `data` as the object `key` and returns its ETag.
+    ///
+    /// Accepts any byte slice (`ByteBuffer`, `[u8]`, `String`) without requiring callers to
+    /// convert large buffers to a `String` up front. Payloads larger than
+    /// `Config.multipart_threshold` are sliced directly into concurrent multipart uploads.
+    + fn put_bytes(bucket: String, key: String, data: local &[u8], options: ?PutOptions (null)) String !Error {
+        check_names(bucket, key) !>
+        if data.length > this.config.multipart_threshold {
+            let part_size = this.part_size_for(data.length) !>
+            return this.put_parts_bytes(bucket, key, data, options, "", part_size) !>
+        }
+        let body = data.length == 0 ? "" : data.to_string()
+        return this.put_single(bucket, key, body, options, "") !>
     }
 
     /// Uploads the file at `path` as the object `key` and returns its ETag.
@@ -32,9 +204,10 @@ extend Client {
             let data = fs.read(path) ! throw .io("Cannot read the file '" + path + "'")
             return this.put_single(bucket, key, data, options, content_type) !>
         }
+        let part_size = this.part_size_for(size) !>
         let file = fs.stream(path) ! throw .io("Cannot open the file '" + path + "'")
         defer file.close() _
-        return this.put_parts(bucket, key, file, options, content_type, this.part_size_for(size)) !>
+        return this.put_parts(bucket, key, file, options, content_type, part_size) !>
     }
 
     /// Uploads everything `reader` gives as the object `key` and returns its ETag.
@@ -43,7 +216,8 @@ extend Client {
     /// a longer stream goes up in parts, so memory holds a few parts at a time.
     + fn put_stream(bucket: String, key: String, reader: io.Reader, options: ?PutOptions (null)) String !Error {
         check_names(bucket, key) !>
-        let first = read_full(reader, this.config.multipart_threshold + 1) !>
+        let limit = this.config.multipart_threshold.checked_add(1) ! throw .invalid("multipart_threshold is too large")
+        let first = read_part(reader, limit, 64 * 1024) !>
         if first.length <= this.config.multipart_threshold {
             return this.put_single(bucket, key, first, options, "") !>
         }
@@ -51,30 +225,54 @@ extend Client {
     }
 
     // The configured part size, or larger when `size` would need more than 10000 parts
-    fn part_size_for(size: uint) uint {
-        let min = (size + 9999) / 10000
+    fn part_size_for(size: uint) uint !Error {
+        if size > MAX_OBJECT_SIZE : throw .invalid("Object size exceeds the 5 TiB S3 limit")
+        let min: uint = size == 0 ? 0 : ((size - 1) / MAX_PARTS) + 1
+        if min > MAX_PART_SIZE : throw .invalid("Object size exceeds the 5 TiB S3 limit")
         return min > this.config.part_size ? min : this.config.part_size
     }
 
     fn put_single(bucket: String, key: String, data: String, options: ?PutOptions, guessed_type: String) String !Error {
         let req = Request { method: "PUT", bucket: bucket, key: key, body: data }
-        put_headers(req.headers, options, guessed_type)
+        put_headers(req.headers, options, guessed_type, true)
+        apply_payload_checksums(req.headers, data, options)
         let res = this.call(req) !>
         return unquote(res.headers.get("etag") !? "")
     }
 
     /// Returns the content of the object `key`.
     ///
-    /// `options` can ask for a byte range. The whole object is held in memory; use
-    /// `get_object_into` or `get_file` for large ones.
+    /// `options` can ask for a byte range, conditional headers, or a specific version. When
+    /// `Config.download_concurrency > 1` and the object is larger than
+    /// `Config.download_threshold`, downloads ranges in parallel verified with `If-Match`.
     + fn get_object(bucket: String, key: String, options: ?GetOptions (null)) String !Error {
+        let buf = ByteBuffer.new()
+        this.get_object_in(bucket, key, buf, options) !>
+        return buf.into_string()
+    }
+
+    /// Downloads the object `key` into a reusable `ByteBuffer` `out`, replacing its contents
+    /// while keeping its allocated capacity, and returns what is known about the object.
+    ///
+    /// When the request fails before streaming begins, `out` is left untouched. When
+    /// `Config.download_concurrency > 1` and the object is larger than
+    /// `Config.download_threshold`, downloads ranges in parallel verified with `If-Match`.
+    + fn get_object_in(bucket: String, key: String, out: ByteBuffer, options: ?GetOptions (null)) ObjectInfo !Error {
         check_names(bucket, key) !>
-        let req = Request { method: "GET", bucket: bucket, key: key }
-        range_header(req.headers, options)
-        // Not through `call_into`: http.Client (valk 0.7.8) does not keep a connection whose
-        // body went to an output
-        let res = this.call(req) !>
-        return res.body
+        if this.config.download_concurrency > 1 {
+            let head = this.head_object(bucket, key, head_options_from(options)) !>
+            let start, len = resolve_range(head.size, options) !>
+            if head.etag.length > 0 && len > this.config.download_threshold && len > this.config.download_part_size {
+                return this.get_buffer_parallel(bucket, key, out, head, start, len, options) !>
+            }
+        }
+        return this.get_object_in_single(bucket, key, out, options) !>
+    }
+
+    fn get_object_in_single(bucket: String, key: String, out: ByteBuffer, options: ?GetOptions) ObjectInfo !Error {
+        let req = build_get_request("GET", bucket, key, options, true) !>
+        let res = this.call_into(req, out, out) !>
+        return info_from_headers(key, res.headers)
     }
 
     /// Writes the content of the object `key` to `out` as it arrives, and returns what is known
@@ -84,38 +282,196 @@ extend Client {
     /// part of the object may have been.
     + fn get_object_into(bucket: String, key: String, out: io.Writer, options: ?GetOptions (null)) ObjectInfo !Error {
         check_names(bucket, key) !>
-        let req = Request { method: "GET", bucket: bucket, key: key }
-        range_header(req.headers, options)
+        let req = build_get_request("GET", bucket, key, options, true) !>
         let res = this.call_into(req, out) !>
         return info_from_headers(key, res.headers)
+    }
+
+    /// Opens a pull-based streaming reader (`io.Reader`, `io.Seeker`, `io.Closer`) over the
+    /// object `key`.
+    ///
+    /// `chunk_size` controls how many bytes each ranged GET fetches (0 uses
+    /// `Config.download_part_size`).
+    + fn open_reader(bucket: String, key: String, options: ?GetOptions (null), chunk_size: uint (0)) ObjectReader !Error {
+        check_names(bucket, key) !>
+        let head = this.head_object(bucket, key, head_options_from(options)) !>
+        let start, len = resolve_range(head.size, options) !>
+        let step = chunk_size > 0 ? chunk_size : this.config.download_part_size
+        if step < MIN_DOWNLOAD_PART_SIZE : step = MIN_DOWNLOAD_PART_SIZE
+        let version_id = ""
+        let extra = Map[String]{}
+        if isset(options) {
+            version_id = options.version_id
+            each options.headers as v, k : extra.set(k, v)
+        }
+        return ObjectReader {
+            client: this
+            bucket: bucket
+            key: key
+            version_id: version_id
+            extra_headers: extra
+            info: head
+            length: len
+            start_offset: start
+            chunk_size: step
+        }
     }
 
     /// Downloads the object `key` into the file at `path`, and returns what is known about the
     /// object.
     ///
-    /// The file is created or replaced, and removed again when the download fails.
+    /// Writes to a sibling temporary file and atomically renames it into place on success, so an
+    /// existing file at `path` is never truncated or deleted if the download fails. When
+    /// `Config.download_concurrency > 1` and the object is larger than
+    /// `Config.download_threshold`, downloads ranges in parallel verified with `If-Match`.
     + fn get_file(bucket: String, key: String, path: String, options: ?GetOptions (null)) ObjectInfo !Error {
         check_names(bucket, key) !>
-        let file = fs.stream(path, fs.OpenOptions { write: fs.WriteMode.truncate, create: true }) ! {
-            throw .io("Cannot create the file '" + path + "'")
+        if this.config.download_concurrency > 1 {
+            let head = this.head_object(bucket, key, head_options_from(options)) !>
+            let start, len = resolve_range(head.size, options) !>
+            if head.etag.length > 0 && len > this.config.download_threshold && len > this.config.download_part_size {
+                return this.get_file_parallel(bucket, key, path, head, start, len, options) !>
+            }
         }
-        let info = this.get_object_into(bucket, key, file, options) ! {
-            file.close() _
-            fs.delete_file(path) _
+        let target, tmp_path, fd = create_temp_sibling(path) !>
+        let writer = FileRangeWriter { fd: fd, offset: 0, limit: uint.$max }
+        let info = this.get_object_into(bucket, key, writer, options) ! {
+            io.close(fd) _
+            fs.delete_file(tmp_path) _
             throw E
         }
-        file.close() ! {
-            fs.delete_file(path) _
+        io.close(fd) ! {
+            fs.delete_file(tmp_path) _
             throw .io("Cannot write the file '" + path + "'")
+        }
+        move_temp_to_target(tmp_path, target) ! {
+            fs.delete_file(tmp_path) _
+            throw .io("Cannot replace the file '" + path + "'")
         }
         return info
     }
 
+    fn get_buffer_parallel(bucket: String, key: String, out: ByteBuffer, head: ObjectInfo, start: uint, total_len: uint, options: ?GetOptions) ObjectInfo !Error {
+        let part_size = this.config.download_part_size
+        let concurrency = this.config.download_concurrency
+        let version_id = isset(options) ? options.version_id : ""
+        let extra = isset(options) ? options.headers : Map[String]{}
+        let etag_match = "\"" + head.etag + "\""
+
+        out.clear()
+        out.resize(total_len)
+
+        let tasks = Array[co(DownloadPartResult)]{}
+        let failure: ?Error = null
+        let offset: uint = 0
+        let index: uint = 0
+        while offset < total_len {
+            let rem = total_len - offset
+            let len = rem < part_size ? rem : part_size
+            let writer = BufferRangeWriter { target: out, offset: offset, limit: len }
+            tasks.append(co this.download_range_task(bucket, key, start + offset, len, etag_match, version_id, extra, writer, index))
+            index++
+            offset += len
+            if tasks.length >= concurrency {
+                let task = tasks.pop_first() ! break
+                let r = await task
+                if isset(r.err) {
+                    failure = r.err
+                    break
+                }
+            }
+        }
+        each tasks as task {
+            let r = await task
+            if isset(r.err) && !isset(failure) : failure = r.err
+        }
+        if isset(failure) {
+            out.clear()
+            throw failure
+        }
+        head.size = total_len
+        return head
+    }
+
+    fn get_file_parallel(bucket: String, key: String, path: String, head: ObjectInfo, start: uint, total_len: uint, options: ?GetOptions) ObjectInfo !Error {
+        let part_size = this.config.download_part_size
+        let concurrency = this.config.download_concurrency
+        let version_id = isset(options) ? options.version_id : ""
+        let extra = isset(options) ? options.headers : Map[String]{}
+        let etag_match = "\"" + head.etag + "\""
+
+        let target, tmp_path, fd = create_temp_sibling(path) !>
+        let tasks = Array[co(DownloadPartResult)]{}
+        let failure: ?Error = null
+        let offset: uint = 0
+        let index: uint = 0
+        while offset < total_len {
+            let rem = total_len - offset
+            let len = rem < part_size ? rem : part_size
+            let writer = FileRangeWriter { fd: fd, offset: offset, limit: len }
+            tasks.append(co this.download_range_task(bucket, key, start + offset, len, etag_match, version_id, extra, writer, index))
+            index++
+            offset += len
+            if tasks.length >= concurrency {
+                let task = tasks.pop_first() ! break
+                let r = await task
+                if isset(r.err) {
+                    failure = r.err
+                    break
+                }
+            }
+        }
+        each tasks as task {
+            let r = await task
+            if isset(r.err) && !isset(failure) : failure = r.err
+        }
+        if isset(failure) {
+            io.close(fd) _
+            fs.delete_file(tmp_path) _
+            throw failure
+        }
+        io.close(fd) ! {
+            fs.delete_file(tmp_path) _
+            throw .io("Cannot write the file '" + path + "'")
+        }
+        move_temp_to_target(tmp_path, target) ! {
+            fs.delete_file(tmp_path) _
+            throw .io("Cannot replace the file '" + path + "'")
+        }
+        head.size = total_len
+        return head
+    }
+
+    fn download_range_task(bucket: String, key: String, offset: uint, length: uint, etag_match: String, version_id: String, extra: Map[String], writer: io.Writer, index: uint) DownloadPartResult {
+        let opts = GetOptions {
+            offset: offset
+            length: length
+            if_match: etag_match
+            version_id: version_id
+            headers: extra
+        }
+        let req = build_get_request("GET", bucket, key, opts, true) ! {
+            return DownloadPartResult { index: index, err: E }
+        }
+        let counter = CountingWriter { inner: writer }
+        this.call_into(req, counter) ! {
+            return DownloadPartResult { index: index, err: E }
+        }
+        if counter.written != length {
+            return DownloadPartResult { index: index, err: .protocol("Range download returned %{counter.written} bytes, expected %{length}") }
+        }
+        return DownloadPartResult { index: index }
+    }
+
     /// Returns what is known about the object `key` without downloading it; throws `not_found`
     /// when there is no such object.
-    + fn head_object(bucket: String, key: String) ObjectInfo !Error {
+    ///
+    /// Pass `options` for conditional checks (`if_match`, `if_none_match`, etc.) or a specific
+    /// `version_id`.
+    + fn head_object(bucket: String, key: String, options: ?GetOptions (null)) ObjectInfo !Error {
         check_names(bucket, key) !>
-        let res = this.call(Request { method: "HEAD", bucket: bucket, key: key }) !>
+        let req = build_get_request("HEAD", bucket, key, options, false) !>
+        let res = this.call(req) !>
         return info_from_headers(key, res.headers)
     }
 
@@ -128,37 +484,58 @@ extend Client {
         return true
     }
 
-    /// Deletes the object `key`. Deleting a key that does not exist is not an error.
-    + fn delete_object(bucket: String, key: String) !Error {
+    /// Deletes the object `key` (or a specific `version_id`). Deleting a key that does not exist
+    /// is not an error.
+    + fn delete_object(bucket: String, key: String, version_id: String ("")) !Error {
         check_names(bucket, key) !>
-        this.call(Request { method: "DELETE", bucket: bucket, key: key }) !>
+        let query: ?Map[String] = version_id.length > 0 ? Map[String]{ "versionId" => version_id } : null
+        this.call(Request { method: "DELETE", bucket: bucket, key: key, query: query }) !>
     }
 
     /// Deletes many objects, up to 1000 per request, and returns the keys that could not be
     /// deleted. Keys that do not exist count as deleted.
     + fn delete_objects(bucket: String, keys: Array[String]) Array[DeleteFailure] !Error {
-        check_names(bucket, "-") !>
+        let ids = Array[ObjectIdentifier]{}
+        each keys as key : ids.append(ObjectIdentifier { key: key })
+        return this.delete_object_versions(bucket, ids) !>
+    }
+
+    /// Deletes many object keys or specific versions, up to 1000 per request, and returns any
+    /// entries the server refused to delete.
+    + fn delete_object_versions(bucket: String, objects: Array[ObjectIdentifier]) Array[DeleteFailure] !Error {
+        validate_bucket(bucket) !>
         let failures = Array[DeleteFailure]{}
         let start: uint = 0
-        while start < keys.length {
-            let count = keys.length - start
+        while start < objects.length {
+            let count = objects.length - start
             if count > 1000 : count = 1000
-            let body = ByteBuffer.new(count * 64 + 64)
+            let body = ByteBuffer.new(count * 80 + 64)
             body.write("<Delete><Quiet>true</Quiet>")
-            each keys.range(start, count) as key {
+            each objects.range(start, count) as obj {
                 body.write("<Object><Key>")
-                xml_escape(body, key)
-                body.write("</Key></Object>")
+                xml_escape(body, obj.key)
+                body.write("</Key>")
+                if obj.version_id.length > 0 {
+                    body.write("<VersionId>")
+                    xml_escape(body, obj.version_id)
+                    body.write("</VersionId>")
+                }
+                body.write("</Object>")
             }
             body.write("</Delete>")
-            let text = body.to_string()
+            let text = body.into_string()
             let req = Request { method: "POST", bucket: bucket, query: Map[String]{ "delete" => "" }, body: text }
-            req.headers.set("content-md5", crypto.base64_encode(crypto.hash(text, crypto.HashAlgorithm.md5)))
+            req.headers.set("content-md5", md5_base64(text))
             req.headers.set("content-type", "application/xml")
             let res = this.call(req) !>
             let root = parse_xml(res.body) !>
             each root.all("Error") as e {
-                failures.append(DeleteFailure { key: e.text_of("Key"), code: e.text_of("Code"), message: e.text_of("Message") })
+                failures.append(DeleteFailure {
+                    key: e.text_of("Key")
+                    code: e.text_of("Code")
+                    message: e.text_of("Message")
+                    version_id: e.text_of("VersionId")
+                })
             }
             start += count
         }
@@ -166,24 +543,115 @@ extend Client {
     }
 
     /// Copies an object inside the service, without downloading it, and returns the ETag of the
-    /// copy. Objects up to 5 GiB can be copied this way.
+    /// copy. Automatically falls back to multipart copy (`UploadPartCopy`) if the service
+    /// reports the object exceeds the 5 GiB single-copy limit.
     ///
     /// The copy keeps the content type and metadata of the source, unless `options` is given:
-    /// then the copy gets those of `options` instead.
+    /// then the copy gets those of `options` instead. Use `copy_object_with` to set headers such
+    /// as storage class without replacing source metadata, or to copy a specific `source_version_id`.
     + fn copy_object(from_bucket: String, from_key: String, bucket: String, key: String, options: ?PutOptions (null)) String !Error {
+        let copy_opts: ?CopyOptions = null
+        if isset(options) {
+            copy_opts = CopyOptions {
+                metadata_directive: MetadataDirective.replace
+                content_type: options.content_type
+                metadata: options.metadata
+                headers: options.headers
+                if_match: options.if_match
+                if_none_match: options.if_none_match
+            }
+        }
+        return this.copy_object_with(from_bucket, from_key, bucket, key, copy_opts) !>
+    }
+
+    /// Copies an object inside the service with full control over `CopyOptions`, including
+    /// `metadata_directive` (`copy` or `replace`), `source_version_id`, and conditional headers.
+    ///
+    /// Automatically falls back to `copy_object_multipart` if the service rejects a >5 GiB
+    /// single-request copy with `EntityTooLarge`.
+    + fn copy_object_with(from_bucket: String, from_key: String, bucket: String, key: String, options: ?CopyOptions (null)) String !Error {
         check_names(from_bucket, from_key) !>
         check_names(bucket, key) !>
         let req = Request { method: "PUT", bucket: bucket, key: key }
-        req.headers.set("x-amz-copy-source", "/" + from_bucket + "/" + uri_encode(from_key, true))
+        let source_version = isset(options) ? options.source_version_id : ""
+        req.headers.set("x-amz-copy-source", copy_source_header(from_bucket, from_key, source_version))
         if isset(options) {
-            req.headers.set("x-amz-metadata-directive", "REPLACE")
-            put_headers(req.headers, options, "")
+            if options.metadata_directive == MetadataDirective.replace {
+                req.headers.set("x-amz-metadata-directive", "REPLACE")
+                each options.metadata as v, k : req.headers.set("x-amz-meta-" + k.lower(), v)
+                each options.headers as v, k : req.headers.set(k.lower(), v)
+                if options.content_type.length > 0 : req.headers.set("content-type", options.content_type)
+            } else {
+                each options.headers as v, k : req.headers.set(k.lower(), v)
+            }
+            if options.source_if_match.length > 0 : req.headers.set("x-amz-copy-source-if-match", options.source_if_match)
+            if options.source_if_none_match.length > 0 : req.headers.set("x-amz-copy-source-if-none-match", options.source_if_none_match)
+            if options.source_if_modified_since.length > 0 : req.headers.set("x-amz-copy-source-if-modified-since", options.source_if_modified_since)
+            if options.source_if_unmodified_since.length > 0 : req.headers.set("x-amz-copy-source-if-unmodified-since", options.source_if_unmodified_since)
+            if options.if_match.length > 0 : req.headers.set("if-match", options.if_match)
+            if options.if_none_match.length > 0 : req.headers.set("if-none-match", options.if_none_match)
         }
-        let res = this.call(req) !>
+        let res = this.call(req) ! {
+            if E is .response && (E.s3_code == "EntityTooLarge" || E.s3_code == "InvalidRequest") && E.message.lower().contains("5gb") {
+                return this.copy_object_multipart(from_bucket, from_key, bucket, key, options) !>
+            }
+            if E is .response && E.s3_code == "EntityTooLarge" {
+                return this.copy_object_multipart(from_bucket, from_key, bucket, key, options) !>
+            }
+            throw E
+        }
         // A copy can fail after the 200 status went out
         let root = parse_xml(res.body) !>
         if root.name == "Error" : throw_s3(root.text_of("Code"), root.text_of("Message"), res.status, root.text_of("RequestId"), req)
         return unquote(root.text_of("ETag"))
+    }
+
+    /// Returns the tags attached to the object `key` (or a specific `version_id`).
+    + fn get_object_tagging(bucket: String, key: String, version_id: String ("")) Map[String] !Error {
+        check_names(bucket, key) !>
+        let query = Map[String]{ "tagging" => "" }
+        if version_id.length > 0 : query.set("versionId", version_id)
+        let res = this.call(Request { method: "GET", bucket: bucket, key: key, query: query }) !>
+        let root = parse_xml(res.body) !>
+        let tags = Map[String]{}
+        let tagset = root.child("TagSet")
+        if isset(tagset) {
+            each tagset.all("Tag") as tag {
+                let k = tag.text_of("Key")
+                if k.length > 0 : tags.set(k, tag.text_of("Value"))
+            }
+        }
+        return tags
+    }
+
+    /// Replaces the tags on the object `key` (or a specific `version_id`).
+    + fn put_object_tagging(bucket: String, key: String, tags: Map[String], version_id: String ("")) !Error {
+        check_names(bucket, key) !>
+        let body = ByteBuffer.new(tags.length * 64 + 64)
+        body.write("<Tagging><TagSet>")
+        each tags as v, k {
+            body.write("<Tag><Key>")
+            xml_escape(body, k)
+            body.write("</Key><Value>")
+            xml_escape(body, v)
+            body.write("</Value></Tag>")
+        }
+        body.write("</TagSet></Tagging>")
+        let text = body.into_string()
+        let query = Map[String]{ "tagging" => "" }
+        if version_id.length > 0 : query.set("versionId", version_id)
+        let req = Request { method: "PUT", bucket: bucket, key: key, query: query, body: text }
+        req.headers.set("content-md5", md5_base64(text))
+        req.headers.set("content-type", "application/xml")
+        this.call(req) !>
+    }
+
+    /// Removes all tags from the object `key` (or a specific `version_id`).
+    + fn delete_object_tagging(bucket: String, key: String, version_id: String ("")) !Error {
+        check_names(bucket, key) !>
+        let query = Map[String]{ "tagging" => "" }
+        if version_id.length > 0 : query.set("versionId", version_id)
+        this.call(Request { method: "DELETE", bucket: bucket, key: key, query: query }) !>
     }
 
     /// Returns a URL that downloads the object `key` without credentials until it expires, at
@@ -200,6 +668,56 @@ extend Client {
         return this.presign("PUT", bucket, key, expires_seconds)
     }
 
+    /// Returns a validated presigned URL for a `HEAD` request on `key`.
+    + fn presign_head(bucket: String, key: String, expires_seconds: uint (3600)) String !Error {
+        return this.presign_url("HEAD", bucket, key, PresignOptions { expires_seconds: expires_seconds }) !>
+    }
+
+    /// Returns a validated presigned URL for a `DELETE` request on `key`.
+    + fn presign_delete(bucket: String, key: String, expires_seconds: uint (3600)) String !Error {
+        return this.presign_url("DELETE", bucket, key, PresignOptions { expires_seconds: expires_seconds }) !>
+    }
+
+    /// Returns a validated presigned URL for any HTTP `method` (such as `GET`, `PUT`, `HEAD`,
+    /// `DELETE`), supporting custom query parameters (e.g. `response-content-disposition`) and
+    /// signed headers (e.g. `content-type`, `content-md5`, `x-amz-meta-*`).
+    ///
+    /// Throws `invalid` when `method`, `bucket`, or `key` is invalid or `expires_seconds` is not
+    /// between 1 and 604800 (7 days).
+    + fn presign_url(method: String, bucket: String, key: String, options: ?PresignOptions (null)) String !Error {
+        check_names(bucket, key) !>
+        if method.bytes == 0 : throw .invalid("The HTTP method is empty")
+        each method as ch {
+            if !(ch >= 'A' && ch <= 'Z') : throw .invalid("The HTTP method '" + method + "' is invalid")
+        }
+        let opts = options ?? PresignOptions {}
+        if opts.expires_seconds == 0 || opts.expires_seconds > 604800 {
+            throw .invalid("expires_seconds must be between 1 and 604800 (7 days)")
+        }
+        let host, path = this.location(bucket, key)
+        let base = this.scheme + "://" + host + path
+
+        let query = Map[String]{}
+        each opts.query as v, k : query.set(k, v)
+        if opts.version_id.length > 0 : query.set("versionId", opts.version_id)
+        if opts.response_content_type.length > 0 : query.set("response-content-type", opts.response_content_type)
+        if opts.response_content_disposition.length > 0 : query.set("response-content-disposition", opts.response_content_disposition)
+        if opts.response_cache_control.length > 0 : query.set("response-cache-control", opts.response_cache_control)
+
+        if this.config.access_key.bytes == 0 {
+            if query.length > 0 : return base + "?" + canonical_query(query)
+            return base
+        }
+
+        let headers = Map[String]{}
+        each opts.headers as v, k : headers.set(k.lower(), v)
+        if opts.content_type.length > 0 : headers.set("content-type", opts.content_type)
+        if opts.content_md5.length > 0 : headers.set("content-md5", opts.content_md5)
+        let q: ?Map[String] = query.length > 0 ? query : null
+        let h: ?Map[String] = headers.length > 0 ? headers : null
+        return base + "?" + this.signer.presign(method, host, path, q, opts.expires_seconds, time.unix_ms() / 1000, h)
+    }
+
     fn presign(method: String, bucket: String, key: String, expires_seconds: uint) String {
         let host, path = this.location(bucket, key)
         let base = this.scheme + "://" + host + path
@@ -207,67 +725,223 @@ extend Client {
         return base + "?" + this.signer.presign(method, host, path, null, expires_seconds, time.unix_ms() / 1000)
     }
 
-    /// Creates a bucket. In AWS regions other than `us-east-1` it is created in the client's
-    /// region. Throws `response` with `s3_code` `BucketAlreadyOwnedByYou` or
-    /// `BucketAlreadyExists` when the name is taken.
+    /// Creates a bucket. In regions other than `us-east-1` and `auto`, sends a
+    /// `LocationConstraint` for the client's region. Throws `response` with `s3_code`
+    /// `BucketAlreadyOwnedByYou` or `BucketAlreadyExists` when the name is taken.
     + fn create_bucket(bucket: String) !Error {
-        check_names(bucket, "-") !>
+        validate_bucket(bucket) !>
         let req = Request { method: "PUT", bucket: bucket }
         let region = this.config.region
-        if region != "us-east-1" && region != "auto" && this.config.endpoint.bytes == 0 {
-            req.body = "<CreateBucketConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><LocationConstraint>" + region + "</LocationConstraint></CreateBucketConfiguration>"
+        if region != "us-east-1" && region != "auto" {
+            let body = ByteBuffer.new(128 + region.bytes)
+            body.write("<CreateBucketConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><LocationConstraint>")
+            xml_escape(body, region)
+            body.write("</LocationConstraint></CreateBucketConfiguration>")
+            req.body = body.into_string()
+            req.headers.set("content-type", "application/xml")
         }
         this.call(req) !>
     }
 
     /// Deletes a bucket, which must be empty.
     + fn delete_bucket(bucket: String) !Error {
-        check_names(bucket, "-") !>
+        validate_bucket(bucket) !>
         this.call(Request { method: "DELETE", bucket: bucket }) !>
     }
 
     /// Returns whether the bucket exists and the credentials may use it.
     + fn bucket_exists(bucket: String) bool !Error {
-        check_names(bucket, "-") !>
-        this.call(Request { method: "HEAD", bucket: bucket }) ! {
+        this.head_bucket(bucket) ! {
             if E is .not_found : return false
             throw E
         }
         return true
     }
 
+    /// Checks that `bucket` exists and returns metadata such as its region (`x-amz-bucket-region`).
+    /// Throws `not_found` when the bucket does not exist.
+    + fn head_bucket(bucket: String) BucketInfo !Error {
+        validate_bucket(bucket) !>
+        let res = this.call(Request { method: "HEAD", bucket: bucket }) !>
+        return BucketInfo {
+            name: bucket
+            region: res.headers.get("x-amz-bucket-region") !? ""
+        }
+    }
+
     /// Returns the names of the buckets the credentials own.
     + fn list_buckets() Array[String] !Error {
+        let buckets = this.list_buckets_info() !>
+        let names = Array[String]{}
+        each buckets as b : names.append(b.name)
+        return names
+    }
+
+    /// Returns the buckets the credentials own, including each bucket's `creation_date`.
+    + fn list_buckets_info() Array[BucketInfo] !Error {
         let res = this.call(Request { method: "GET" }) !>
         let root = parse_xml(res.body) !>
-        let names = Array[String]{}
+        let list = Array[BucketInfo]{}
         let buckets = root.child("Buckets")
         if isset(buckets) {
-            each buckets.all("Bucket") as b : names.append(b.text_of("Name"))
+            each buckets.all("Bucket") as b {
+                list.append(BucketInfo {
+                    name: b.text_of("Name")
+                    creation_date: b.text_of("CreationDate")
+                })
+            }
         }
-        return names
+        return list
+    }
+
+    /// Returns the versioning status of `bucket`: `"Enabled"`, `"Suspended"`, or `""` when
+    /// versioning has never been enabled.
+    + fn get_bucket_versioning(bucket: String) String !Error {
+        validate_bucket(bucket) !>
+        let res = this.call(Request { method: "GET", bucket: bucket, query: Map[String]{ "versioning" => "" } }) !>
+        let root = parse_xml(res.body) !>
+        return root.text_of("Status")
+    }
+
+    /// Sets the versioning status of `bucket` to `"Enabled"` or `"Suspended"`.
+    + fn put_bucket_versioning(bucket: String, status: String) !Error {
+        validate_bucket(bucket) !>
+        if status != "Enabled" && status != "Suspended" {
+            throw .invalid("Versioning status must be 'Enabled' or 'Suspended'")
+        }
+        let body = "<VersioningConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Status>" + status + "</Status></VersioningConfiguration>"
+        let req = Request { method: "PUT", bucket: bucket, query: Map[String]{ "versioning" => "" }, body: body }
+        req.headers.set("content-md5", md5_base64(body))
+        req.headers.set("content-type", "application/xml")
+        this.call(req) !>
     }
 }
 
 fn check_names(bucket: String, key: String) !Error {
-    if bucket.length == 0 : throw .invalid("The bucket name is empty")
+    validate_bucket(bucket) !>
     if key.length == 0 : throw .invalid("The key is empty")
 }
 
-fn put_headers(headers: Map[String], options: ?PutOptions, guessed_type: String) {
-    let content_type = guessed_type
-    if isset(options) {
-        if options.content_type.length > 0 : content_type = options.content_type
-        each options.metadata as v, k : headers.set("x-amz-meta-" + k.lower(), v)
-        each options.headers as v, k : headers.set(k.lower(), v)
-    }
-    if content_type.length > 0 : headers.set("content-type", content_type)
+fn copy_source_header(from_bucket: String, from_key: String, version_id: String) String {
+    let base = "/" + from_bucket + "/" + uri_encode(from_key, true)
+    if version_id.length > 0 : return base + "?versionId=" + uri_encode(version_id)
+    return base
 }
 
-fn range_header(headers: Map[String], options: ?GetOptions) {
+fn put_headers(headers: Map[String], options: ?PutOptions, guessed_type: String, include_conditionals: bool) {
+    if guessed_type.length > 0 : headers.set("content-type", guessed_type)
+    if isset(options) {
+        each options.metadata as v, k : headers.set("x-amz-meta-" + k.lower(), v)
+        each options.headers as v, k : headers.set(k.lower(), v)
+        if options.content_type.length > 0 : headers.set("content-type", options.content_type)
+        if include_conditionals {
+            if options.if_match.length > 0 : headers.set("if-match", options.if_match)
+            if options.if_none_match.length > 0 : headers.set("if-none-match", options.if_none_match)
+        }
+    }
+}
+
+fn apply_payload_checksums(headers: Map[String], data: local &[u8], options: ?PutOptions) {
+    if !isset(options) : return
+    if options.content_md5 : headers.set("content-md5", md5_base64(data))
+    match options.checksum {
+        .crc32 => headers.set("x-amz-checksum-crc32", crc32_base64(data))
+        .crc32c => headers.set("x-amz-checksum-crc32c", crc32c_base64(data))
+        .sha256 => headers.set("x-amz-checksum-sha256", sha256_base64(data))
+        .none => {}
+    }
+}
+
+fn checksum_algorithm_name(alg: ChecksumAlgorithm) String {
+    return match alg : String {
+        .crc32 => "CRC32"
+        .crc32c => "CRC32C"
+        .sha256 => "SHA256"
+        .none => ""
+    }
+}
+
+fn build_get_request(method: String, bucket: String, key: String, options: ?GetOptions, include_range: bool) Request !Error {
+    let req = Request {
+        method: method
+        bucket: bucket
+        key: key
+        max_response_bytes: method == "GET" ? 0 : DEFAULT_MAX_CONTROL_RESPONSE_SIZE
+    }
+    if isset(options) {
+        each options.headers as v, k : req.headers.set(k.lower(), v)
+        if options.if_match.length > 0 : req.headers.set("if-match", options.if_match)
+        if options.if_none_match.length > 0 : req.headers.set("if-none-match", options.if_none_match)
+        if options.if_modified_since.length > 0 : req.headers.set("if-modified-since", options.if_modified_since)
+        if options.if_unmodified_since.length > 0 : req.headers.set("if-unmodified-since", options.if_unmodified_since)
+        if options.version_id.length > 0 : req.query = Map[String]{ "versionId" => options.version_id }
+        if include_range : range_header(req.headers, options) !>
+    }
+    return req
+}
+
+fn head_options_from(options: ?GetOptions) ?GetOptions {
+    if !isset(options) : return null
+    return GetOptions {
+        if_match: options.if_match
+        if_none_match: options.if_none_match
+        if_modified_since: options.if_modified_since
+        if_unmodified_since: options.if_unmodified_since
+        version_id: options.version_id
+        headers: options.headers
+    }
+}
+
+fn range_header(headers: Map[String], options: ?GetOptions) !Error {
     if !isset(options) || (options.offset == 0 && options.length == 0) : return
-    let end = options.length > 0 ? (options.offset + options.length - 1).to_string() : ""
-    headers.set("range", "bytes=" + options.offset + "-" + end)
+    if options.length > 0 {
+        let end = options.offset.checked_add(options.length - 1) ! throw .invalid("The byte range overflows")
+        headers.set("range", "bytes=" + options.offset + "-" + end)
+    } else {
+        headers.set("range", "bytes=" + options.offset + "-")
+    }
+}
+
+fn resolve_range(object_size: uint, options: ?GetOptions) (uint, uint) !Error {
+    if !isset(options) || (options.offset == 0 && options.length == 0) : return (0, object_size)
+    if options.length > 0 {
+        // Validate arithmetic even before clamping
+        options.offset.checked_add(options.length - 1) ! throw .invalid("The byte range overflows")
+    }
+    if options.offset >= object_size : return (options.offset, 0)
+    let remain = object_size - options.offset
+    if options.length == 0 || options.length >= remain : return (options.offset, remain)
+    return (options.offset, options.length)
+}
+
+fn create_temp_sibling(path: String) (String, String, Fd) !Error {
+    let target = fs.resolve(path)
+    let dir = fs.dir_of(target)
+    let base = fs.basename(target)
+    if base.bytes == 0 : throw .io("Cannot create the file '" + path + "'")
+    let tries: uint = 0
+    while tries < 32 {
+        tries++
+        let candidate = fs.add(dir, "." + base + ".s3tmp-" + String.random(12))
+        let fd = fs.open(candidate, fs.OpenOptions {
+            read: false
+            write: fs.WriteMode.preserve
+            create: true
+            exclusive: true
+        }) ! {
+            if fs.exists(candidate) : continue
+            throw .io("Cannot create the file '" + path + "'")
+        }
+        return (target, candidate, fd)
+    }
+    throw .io("Cannot create a temporary file for '" + path + "'")
+}
+
+fn move_temp_to_target(tmp_path: String, target: String) !io.IoError {
+    #if OS == "win"
+    if fs.exists(target) : fs.delete_file(target) _
+    #end
+    fs.move(tmp_path, target) !>
 }
 
 fn unquote(etag: String) String {
@@ -275,12 +949,25 @@ fn unquote(etag: String) String {
     return etag
 }
 
+fn parse_content_range_total(header: String) uint {
+    let slash = header.index_of_byte('/') !? header.length
+    if slash + 1 >= header.length : return 0
+    return header.range(slash + 1, header.length - slash - 1).trim().to_uint() !? 0
+}
+
 fn info_from_headers(key: String, headers: http.Headers) ObjectInfo {
     let info = ObjectInfo { key: key }
+    let has_total = false
     each headers as value, name {
         let n = name.lower()
         if n == "content-length" {
             info.size = value.to_uint() !? 0
+        } else if n == "content-range" {
+            let total = parse_content_range_total(value)
+            if total > 0 {
+                info.total_size = total
+                has_total = true
+            }
         } else if n == "etag" {
             info.etag = unquote(value)
         } else if n == "last-modified" {
@@ -289,9 +976,18 @@ fn info_from_headers(key: String, headers: http.Headers) ObjectInfo {
             info.content_type = value
         } else if n == "x-amz-storage-class" {
             info.storage_class = value
+        } else if n == "x-amz-version-id" {
+            info.version_id = value
+        } else if n == "cache-control" {
+            info.cache_control = value
+        } else if n == "content-disposition" {
+            info.content_disposition = value
+        } else if n == "content-encoding" {
+            info.content_encoding = value
         } else if n.starts_with("x-amz-meta-") {
             info.metadata.set(n.range(11, n.length - 11), value)
         }
     }
+    if !has_total : info.total_size = info.size
     return info
 }

@@ -1,0 +1,213 @@
+use s3
+use valk.io
+use valk.core
+
+// Non-ByteBuffer io.Writer to exercise the buffered path of uri_encode_into
+class SliceAccumulator is io.Writer {
+    buf: ByteBuffer (.new())
+
+    + fn write(data: local &[u8]) uint !io.IoError {
+        this.buf.write(data)
+        return data.length
+    }
+}
+
+test "Unit: Signer secret_key rotation invalidates cached signing key" {
+    let signer = s3.Signer { access_key: "AKID", secret_key: "secret-one", region: "us-east-1" }
+    let h1 = Map[String]{ "host" => "example.com" }
+    let auth1 = signer.sign("GET", "/a", null, h1, s3.EMPTY_SHA256, 1700000000)
+
+    // Mutate secret_key on the same day/region/service
+    signer.secret_key = "secret-two"
+    let h2 = Map[String]{ "host" => "example.com" }
+    let auth2 = signer.sign("GET", "/a", null, h2, s3.EMPTY_SHA256, 1700000000)
+
+    let fresh = s3.Signer { access_key: "AKID", secret_key: "secret-two", region: "us-east-1" }
+    let h3 = Map[String]{ "host" => "example.com" }
+    let auth3 = fresh.sign("GET", "/a", null, h3, s3.EMPTY_SHA256, 1700000000)
+
+    assert(auth1 != auth2)
+    assert(auth2 == auth3)
+}
+
+test "Unit: Signer folds duplicate case-insensitive headers and replaces X-Amz-Date" {
+    let signer = s3.Signer { access_key: "AKID", secret_key: "secret", region: "us-east-1" }
+    let headers = Map[String]{
+        "Host" => "example.com"
+        "X-Amz-Date" => "19990101T000000Z"
+        "X-Custom" => " alpha "
+        "x-custom" => "beta"
+    }
+    let auth = signer.sign("GET", "/test", null, headers, s3.EMPTY_SHA256, 1700000000)
+    assert(auth.contains("SignedHeaders=host;x-amz-date;x-custom,"))
+    assert(!headers.has("X-Amz-Date"))
+    assert((headers.get("x-amz-date") !? "") == s3.amz_date(1700000000))
+
+    let canonical = signer.canonical_request("GET", "/test", null, headers, s3.EMPTY_SHA256)
+    assert(canonical.contains("x-custom:alpha,beta\n"))
+}
+
+test "Unit: Signer presign with custom signed headers" {
+    let signer = s3.Signer { access_key: "AKID", secret_key: "secret", region: "us-east-1" }
+    let headers = Map[String]{ "Content-Type" => "application/json", "x-amz-meta-tag" => "v1" }
+    let query = Map[String]{ "response-content-disposition" => "attachment" }
+    let qs = signer.presign("PUT", "example.com", "/k", query, 900, 1700000000, headers)
+    assert(qs.contains("X-Amz-SignedHeaders=content-type%3Bhost%3Bx-amz-meta-tag"))
+    assert(qs.contains("response-content-disposition=attachment"))
+}
+
+test "Unit: uri_encode_into and uri_encode_in" {
+    let raw = "dir/a b+c/é~.-_"
+    let expected_no_slash = s3.uri_encode(raw, false)
+    let expected_keep_slash = s3.uri_encode(raw, true)
+
+    // ByteBuffer fast path
+    let buf = ByteBuffer.new(64)
+    let n1 = s3.uri_encode_into(raw, buf, false) !!
+    assert(n1 == expected_no_slash.length)
+    assert(buf.to_string() == expected_no_slash)
+
+    buf.clear()
+    let n2 = s3.uri_encode_into(raw, buf, true) !!
+    assert(n2 == expected_keep_slash.length)
+    assert(buf.to_string() == expected_keep_slash)
+
+    // Generic io.Writer path (including >256 bytes to exercise chunk flushing)
+    let big = ("a b/" + "é").repeat(120)
+    let acc = SliceAccumulator {}
+    let n3 = s3.uri_encode_into(big, acc, false) !!
+    let exp_big = s3.uri_encode(big, false)
+    assert(n3 == exp_big.length)
+    assert(acc.buf.to_string() == exp_big)
+
+    // Zero-allocation uri_encode_in
+    let fixed: [u8 x 128] = @undefined
+    let out_slice: local mut &[u8] = &fixed
+    let n4 = s3.uri_encode_in(raw, out_slice, false) !!
+    assert(out_slice.view(0, n4).to_string() == expected_no_slash)
+
+    let tiny: [u8 x 4] = @undefined
+    let tiny_slice: local mut &[u8] = &tiny
+    let too_small = false
+    s3.uri_encode_in("a b c", tiny_slice, false) ! if E is .invalid : too_small = true
+    assert(too_small)
+}
+
+test "Unit: bucket name validation rejects injection and invalid names" {
+    let c = s3.Client.new(s3.Config { endpoint: "http://127.0.0.1:9000", path_style: true }) !!
+    let bad = Array[String]{
+        "",
+        "../other",
+        "a/b",
+        "a\\b",
+        "a?x=1",
+        "a#frag",
+        "a@evil.com",
+        "evil:80",
+        "a b",
+        "a\r\nb",
+        "a..b",
+        ".leading",
+        "trailing.",
+        "-leading",
+        "trailing-",
+        "UpperCase",
+        "under_score",
+        "a".repeat(64)
+    }
+    let rejected: uint = 0
+    each bad as b {
+        c.head_bucket(b) ! if E is .invalid : rejected++
+    }
+    assert(rejected == bad.length)
+}
+
+test "Unit: Config validation rejects unsafe or out-of-bounds settings" {
+    let bad_configs = Array[s3.Config]{
+        s3.Config { region: "" },
+        s3.Config { region: "us-east-1/evil" },
+        s3.Config { region: "us east" },
+        s3.Config { access_key: "only-access" },
+        s3.Config { secret_key: "only-secret" },
+        s3.Config { session_token: "token-without-keys" },
+        s3.Config { endpoint: "ftp://example.com" },
+        s3.Config { endpoint: "https://user:pass@example.com" },
+        s3.Config { endpoint: "https://example.com/extra/path" },
+        s3.Config { endpoint: "https://example.com?a=1" },
+        s3.Config { endpoint: "https://example.com#frag" },
+        s3.Config { endpoint: "https://example.com:99999" },
+        s3.Config { part_size: 1024 },
+        s3.Config { part_size: 5 * 1024 * 1024 * 1024 + 1 },
+        s3.Config { multipart_threshold: 5 * 1024 * 1024 * 1024 + 1 },
+        s3.Config { download_part_size: 512 },
+        s3.Config { download_part_size: 5 * 1024 * 1024 * 1024 + 1 }
+    }
+    let rejected: uint = 0
+    each bad_configs as cfg {
+        s3.Client.new(cfg) ! if E is .invalid : rejected++
+    }
+    assert(rejected == bad_configs.length)
+
+    // Trailing slash on endpoint is accepted
+    let ok = s3.Client.new(s3.Config { endpoint: "http://127.0.0.1:9000/", path_style: true }) !!
+    ok.close()
+}
+
+test "Unit: checked arithmetic prevents range overflows" {
+    let c = s3.Client.new(s3.Config { endpoint: "http://127.0.0.1:9000", path_style: true }) !!
+    let caught: uint = 0
+    c.get_object("b", "k", s3.GetOptions { offset: uint.$max, length: 2 }) ! if E is .invalid : caught++
+    c.get_object("b", "k", s3.GetOptions { offset: uint.$max - 5, length: 10 }) ! if E is .invalid : caught++
+    c.upload_part_copy("b", "src", "b", "dst", "up1", 1, s3.CopyPartOptions { offset: uint.$max, length: 2 }) ! if E is .invalid : caught++
+    c.upload_part_copy("b", "src", "b", "dst", "up1", 1, s3.CopyPartOptions { offset: 10, length: 0 }) ! if E is .invalid : caught++
+    c.upload_part("b", "k", "up1", 0, "abc") ! if E is .invalid : caught++
+    c.upload_part("b", "k", "up1", 10001, "abc") ! if E is .invalid : caught++
+    c.upload_part("b", "k", "", 1, "abc") ! if E is .invalid : caught++
+    c.complete_multipart_upload("b", "k", "up1", Array[s3.CompletedPart]{}) ! if E is .invalid : caught++
+    c.complete_multipart_upload("b", "k", "up1", Array[s3.CompletedPart]{
+        s3.CompletedPart { part_number: 1, etag: "e1" },
+        s3.CompletedPart { part_number: 1, etag: "e2" }
+    }) ! if E is .invalid : caught++
+    assert(caught == 9)
+}
+
+test "Unit: presign_url validates method, bucket, key, and expiry bounds" {
+    let c = s3.Client.new(s3.Config { endpoint: "http://127.0.0.1:9000", path_style: true, access_key: "a", secret_key: "b" }) !!
+    let caught: uint = 0
+    c.presign_url("GET", "b", "k", s3.PresignOptions { expires_seconds: 0 }) ! if E is .invalid : caught++
+    c.presign_url("GET", "b", "k", s3.PresignOptions { expires_seconds: 604801 }) ! if E is .invalid : caught++
+    c.presign_url("", "b", "k") ! if E is .invalid : caught++
+    c.presign_url("get", "b", "k") ! if E is .invalid : caught++
+    c.presign_url("GET", "bad/bucket", "k") ! if E is .invalid : caught++
+    c.presign_url("GET", "b", "") ! if E is .invalid : caught++
+    assert(caught == 6)
+
+    let u = c.presign_url("GET", "b", "k", s3.PresignOptions {
+        expires_seconds: 604800
+        response_content_disposition: "attachment; filename=test.txt"
+        content_type: "text/plain"
+    }) !!
+    assert(u.contains("X-Amz-Expires=604800"))
+    assert(u.contains("X-Amz-SignedHeaders=content-type%3Bhost"))
+    assert(u.contains("response-content-disposition="))
+}
+
+synctest "Unit: Config.from_env reads AWS_CA_BUNDLE and AWS_S3_USE_PATH_STYLE" {
+    core.setenv("AWS_CA_BUNDLE", "/etc/ssl/custom.pem") _
+    core.setenv("AWS_S3_USE_PATH_STYLE", "true") _
+    let cfg = s3.Config.from_env()
+    core.unsetenv("AWS_CA_BUNDLE") _
+    core.unsetenv("AWS_S3_USE_PATH_STYLE") _
+    assert((cfg.ca_file ?? "") == "/etc/ssl/custom.pem")
+    assert(cfg.path_style)
+
+    core.setenv("AWS_S3_USE_PATH_STYLE", "1") _
+    let cfg2 = s3.Config.from_env()
+    core.unsetenv("AWS_S3_USE_PATH_STYLE") _
+    assert(cfg2.path_style)
+
+    core.setenv("AWS_S3_USE_PATH_STYLE", "false") _
+    let cfg3 = s3.Config.from_env()
+    core.unsetenv("AWS_S3_USE_PATH_STYLE") _
+    assert(!cfg3.path_style)
+}
