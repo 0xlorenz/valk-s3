@@ -20,8 +20,8 @@ test "Objects: put, get, head, delete" {
     assert(info.etag == etag)
     assert(info.content_type == "text/plain")
     assert(info.last_modified.length > 0)
-    assert((info.metadata.get("owner") !? "") == "ada")
-    assert((info.metadata.get("x") !? "") == "1")
+    assert((info.metadata.get("owner") ! "") == "ada")
+    assert((info.metadata.get("x") ! "") == "1")
     assert(c.object_exists(bucket, "hello.txt") !!)
 
     c.delete_object(bucket, "hello.txt") !!
@@ -50,7 +50,7 @@ test "Objects: keys that need encoding" {
     }
     let found = 0
     each keys as key {
-        if (c.get_object(bucket, key) !? "") == "v:" + key : found++
+        if (c.get_object(bucket, key) ! "") == "v:" + key : found++
     }
     assert(found == keys.length)
     let listed = c.list_all(bucket) !!
@@ -90,7 +90,7 @@ test "Objects: streamed downloads" {
     fs.create_dir_all(tmp_dir()) _
     let path = tmp_dir() + "/download-big.bin"
     c.get_file(bucket, "big", path) !!
-    assert((fs.read(path) !? "") == data)
+    assert((fs.read(path) ! "") == data)
 
     // A failed download writes nothing and leaves no file
     let untouched = ByteBuffer.new()
@@ -114,13 +114,13 @@ test "Objects: copy" {
     assert(etag == crypto.hash_hex("copy me", crypto.HashAlgorithm.md5))
     let kept = c.head_object(bucket, "dir/kept copy") !!
     assert(kept.content_type == "text/x-test")
-    assert((kept.metadata.get("k") !? "") == "v")
+    assert((kept.metadata.get("k") ! "") == "v")
 
     c.copy_object(bucket, "src", bucket, "replaced", s3.PutOptions { content_type: "text/plain", metadata: .{ "n" => "2" } }) !!
     let replaced = c.head_object(bucket, "replaced") !!
     assert(replaced.content_type == "text/plain")
     assert(!replaced.metadata.has("k"))
-    assert((replaced.metadata.get("n") !? "") == "2")
+    assert((replaced.metadata.get("n") ! "") == "2")
     assert((c.get_object(bucket, "replaced") !!) == "copy me")
 
     let failed = false

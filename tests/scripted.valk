@@ -8,7 +8,7 @@ test "Scripted: a busy server is retried" {
     let fake = fake_server().reply(503, SLOW_DOWN).reply(500).reply(200, "finally")
     let running = co serve(fake)
     let c = s3.Client.new(fake.config()) !!
-    let body = c.get_object("b", "k") !? "failed"
+    let body = c.get_object("b", "k") ! "failed"
     assert(body == "finally")
     assert(await running)
     assert(fake.requests.length == 3)
@@ -102,7 +102,7 @@ test "Scripted: answers that cannot be read" {
 
 fn header_from_raw(raw_head: String, lower_name: String) String {
     each raw_head.split("\r\n") as line {
-        let colon = line.index_of_byte(':') !? 0
+        let colon = line.index_of_byte(':') ! 0
         if colon == 0 : continue
         let name = line.range(0, colon).trim().lower()
         if name == lower_name : return line.range(colon + 1, line.length - colon - 1).trim()

@@ -237,7 +237,7 @@ extend Client {
         put_headers(req.headers, options, guessed_type, true)
         apply_payload_checksums(req.headers, data, options)
         let res = this.call(req) !>
-        return unquote(res.headers.get("etag") !? "")
+        return unquote(res.headers.get("etag") ! "")
     }
 
     /// Returns the content of the object `key`.
@@ -765,7 +765,7 @@ extend Client {
         let res = this.call(Request { method: "HEAD", bucket: bucket }) !>
         return BucketInfo {
             name: bucket
-            region: res.headers.get("x-amz-bucket-region") !? ""
+            region: res.headers.get("x-amz-bucket-region") ! ""
         }
     }
 
@@ -950,9 +950,9 @@ fn unquote(etag: String) String {
 }
 
 fn parse_content_range_total(header: String) uint {
-    let slash = header.index_of_byte('/') !? header.length
+    let slash = header.index_of_byte('/') ! header.length
     if slash + 1 >= header.length : return 0
-    return header.range(slash + 1, header.length - slash - 1).trim().to_uint() !? 0
+    return header.range(slash + 1, header.length - slash - 1).trim().to_uint() ! 0
 }
 
 fn info_from_headers(key: String, headers: http.Headers) ObjectInfo {
@@ -961,7 +961,7 @@ fn info_from_headers(key: String, headers: http.Headers) ObjectInfo {
     each headers as value, name {
         let n = name.lower()
         if n == "content-length" {
-            info.size = value.to_uint() !? 0
+            info.size = value.to_uint() ! 0
         } else if n == "content-range" {
             let total = parse_content_range_total(value)
             if total > 0 {

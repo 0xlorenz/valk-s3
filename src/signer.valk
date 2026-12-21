@@ -309,7 +309,7 @@ fn sorted_headers(headers: Map[String]) Array[Pair] {
     })
     let folded = Array[Pair]{}
     each raw as p {
-        let prev = folded.last() !? null
+        let prev = folded.last() ! null
         if isset(prev) && prev.name == p.name {
             prev.value = prev.value + "," + p.value
         } else {

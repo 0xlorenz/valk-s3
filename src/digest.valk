@@ -26,28 +26,32 @@ extern fn EVP_sha256() EVP_MD;
 /// Returns the SHA-256 of `data` as lowercase hex, the form a payload hash takes in a signature.
 + fn sha256_hex(data: local &[u8]) String {
     if data.length == 0 : return EMPTY_SHA256
-    @unsafe
-    let ctx = EVP_MD_CTX_new()
-    if !isset(ctx) : return crypto.hash_hex(data, crypto.HashAlgorithm.sha256)
     let digest: [u8 x 32] = @undefined
-    let ok = EVP_DigestInit_ex(ctx, EVP_sha256(), null) == 1
-    if ok : ok = EVP_DigestUpdate(ctx, data.data, data.length) == 1
-    if ok : ok = EVP_DigestFinal_ex(ctx, @ref(digest), null) == 1
-    EVP_MD_CTX_free(ctx)
+    let ok = false
+    @unsafe {
+        let ctx = EVP_MD_CTX_new()
+        if !isset(ctx) : return crypto.hash_hex(data, crypto.HashAlgorithm.sha256)
+        ok = EVP_DigestInit_ex(ctx, EVP_sha256(), null) == 1
+        if ok : ok = EVP_DigestUpdate(ctx, data.data, data.length) == 1
+        if ok : ok = EVP_DigestFinal_ex(ctx, @ref(digest), null) == 1
+        EVP_MD_CTX_free(ctx)
+    }
     if !ok : return crypto.hash_hex(data, crypto.HashAlgorithm.sha256)
     let raw: local &[u8] = &digest
     return crypto.hex_encode(raw)
 }
 
 fn sha256_base64(data: local &[u8]) String {
-    @unsafe
-    let ctx = EVP_MD_CTX_new()
-    if !isset(ctx) : return crypto.base64_encode(crypto.hash(data, crypto.HashAlgorithm.sha256))
     let digest: [u8 x 32] = @undefined
-    let ok = EVP_DigestInit_ex(ctx, EVP_sha256(), null) == 1
-    if ok && data.length > 0 : ok = EVP_DigestUpdate(ctx, data.data, data.length) == 1
-    if ok : ok = EVP_DigestFinal_ex(ctx, @ref(digest), null) == 1
-    EVP_MD_CTX_free(ctx)
+    let ok = false
+    @unsafe {
+        let ctx = EVP_MD_CTX_new()
+        if !isset(ctx) : return crypto.base64_encode(crypto.hash(data, crypto.HashAlgorithm.sha256))
+        ok = EVP_DigestInit_ex(ctx, EVP_sha256(), null) == 1
+        if ok && data.length > 0 : ok = EVP_DigestUpdate(ctx, data.data, data.length) == 1
+        if ok : ok = EVP_DigestFinal_ex(ctx, @ref(digest), null) == 1
+        EVP_MD_CTX_free(ctx)
+    }
     if !ok : return crypto.base64_encode(crypto.hash(data, crypto.HashAlgorithm.sha256))
     let raw: local &[u8] = &digest
     return crypto.base64_encode(raw)

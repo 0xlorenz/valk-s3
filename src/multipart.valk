@@ -390,13 +390,13 @@ extend Client {
         let root = parse_xml(res.body) !>
         let page = ListPartsPage {
             truncated: root.text_of("IsTruncated") == "true"
-            next_part_number_marker: root.text_of("NextPartNumberMarker").to_uint() !? 0
+            next_part_number_marker: root.text_of("NextPartNumberMarker").to_uint() ! 0
             storage_class: root.text_of("StorageClass")
         }
         each root.all("Part") as node {
             page.parts.append(PartInfo {
-                part_number: node.text_of("PartNumber").to_uint() !? 0
-                size: node.text_of("Size").to_uint() !? 0
+                part_number: node.text_of("PartNumber").to_uint() ! 0
+                size: node.text_of("Size").to_uint() ! 0
                 etag: unquote(node.text_of("ETag"))
                 last_modified: node.text_of("LastModified")
             })
@@ -678,7 +678,7 @@ extend Client {
         let res = this.call(req) !>
         return CompletedPart {
             part_number: number
-            etag: unquote(res.headers.get("etag") !? "")
+            etag: unquote(res.headers.get("etag") ! "")
             checksum_crc32: crc32
             checksum_crc32c: crc32c
             checksum_sha256: sha256
@@ -740,8 +740,7 @@ fn read_part(reader: io.Reader, max: uint, initial_cap: uint) String !Error {
         if avail > want : avail = want
         // Non-escaping local slice passed to `io.Reader.read` avoids setting `buf.lent` so
         // `buf.into_string()` adopts the backing storage without copying.
-        @unsafe
-        let spare = [u8]{ owner: null, data: @ref(@ptrv(buf.data, u8, buf.length)), length: avail }
+        let spare = { @unsafe : <- [u8]{ owner: null, data: @ref(@ptrv(buf.data, u8, buf.length)), length: avail } }
         let n = reader.read(spare) ! {
             if E is .closed : break
             throw .io("Reading the data to upload failed")

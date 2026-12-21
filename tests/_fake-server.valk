@@ -45,7 +45,7 @@ fn serve(fake: FakeServer) bool {
     each fake.responses as res {
         let con = fake.listener.accept(5000) ! return false
         let head, body = read_request(con) ! return false
-        let first_line = head.split("\r\n").get(0) !? ""
+        let first_line = head.split("\r\n").get(0) ! ""
         fake.requests.append(first_line.range(0, first_line.length - 9))
         fake.request_heads.append(head)
         fake.request_bodies.append(body)
@@ -66,7 +66,7 @@ fn read_request(con: net.TcpConnection) (String, String) !io.IoError {
     let chunk = [u8]{ 0 x 65536 }
     let head_end: uint = 0
     while true {
-        head_end = buf.to_string().index_of("\r\n\r\n") !? 0
+        head_end = buf.to_string().index_of("\r\n\r\n") ! 0
         if head_end > 0 : break
         let n = con.read(chunk) !>
         if n == 0 : throw .closed
@@ -75,7 +75,7 @@ fn read_request(con: net.TcpConnection) (String, String) !io.IoError {
     let head = buf.range(0, head_end)
     let length: uint = 0
     each head.split("\r\n") as line {
-        if line.lower().starts_with("content-length:") : length = line.range(15, line.length - 15).trim().to_uint() !? 0
+        if line.lower().starts_with("content-length:") : length = line.range(15, line.length - 15).trim().to_uint() ! 0
     }
     while buf.length < head_end + 4 + length {
         let n = con.read(chunk) !>

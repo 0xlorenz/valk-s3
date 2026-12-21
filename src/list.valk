@@ -30,7 +30,7 @@ extend Client {
         }
         each root.children as node {
             if node.name == "Contents" {
-                let sz = node.text_of("Size").to_uint() !? 0
+                let sz = node.text_of("Size").to_uint() ! 0
                 page.objects.append(ObjectInfo {
                     key: decode_xml_text(node.text_of("Key"), encoded)
                     size: sz
@@ -122,7 +122,7 @@ extend Client {
                     key: decode_xml_text(node.text_of("Key"), encoded)
                     version_id: node.text_of("VersionId")
                     is_latest: node.text_of("IsLatest") == "true"
-                    size: node.text_of("Size").to_uint() !? 0
+                    size: node.text_of("Size").to_uint() ! 0
                     etag: unquote(node.text_of("ETag"))
                     last_modified: node.text_of("LastModified")
                     storage_class: node.text_of("StorageClass")

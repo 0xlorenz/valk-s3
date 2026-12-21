@@ -24,8 +24,8 @@ test "Listing: pages, prefixes and the iterator" {
     }
     assert(pages == 3)
     assert(keys.length == 25)
-    assert((keys.get(0) !? "") == "logs/00.txt")
-    assert((keys.get(24) !? "") == "logs/24.txt")
+    assert((keys.get(0) ! "") == "logs/00.txt")
+    assert((keys.get(24) ! "") == "logs/24.txt")
 
     let first = c.list_objects(bucket, s3.ListOptions { prefix: "logs/1", max_keys: 3 }) !!
     let o = first.objects.get(0) !!

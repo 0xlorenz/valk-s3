@@ -41,7 +41,7 @@ test "Unit: Signer folds duplicate case-insensitive headers and replaces X-Amz-D
     let auth = signer.sign("GET", "/test", null, headers, s3.EMPTY_SHA256, 1700000000)
     assert(auth.contains("SignedHeaders=host;x-amz-date;x-custom,"))
     assert(!headers.has("X-Amz-Date"))
-    assert((headers.get("x-amz-date") !? "") == s3.amz_date(1700000000))
+    assert((headers.get("x-amz-date") ! "") == s3.amz_date(1700000000))
 
     let canonical = signer.canonical_request("GET", "/test", null, headers, s3.EMPTY_SHA256)
     assert(canonical.contains("x-custom:alpha,beta\n"))

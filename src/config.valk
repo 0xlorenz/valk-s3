@@ -74,14 +74,14 @@ use valk.core
     /// defaults; without keys, requests go out unsigned, which public buckets accept.
     + static fn from_env() Config {
         let config = Config {}
-        config.access_key = core.getenv("AWS_ACCESS_KEY_ID") !? ""
-        config.secret_key = core.getenv("AWS_SECRET_ACCESS_KEY") !? ""
-        config.session_token = core.getenv("AWS_SESSION_TOKEN") !? ""
-        config.region = core.getenv("AWS_REGION") !? (core.getenv("AWS_DEFAULT_REGION") !? "us-east-1")
-        config.endpoint = core.getenv("AWS_ENDPOINT_URL_S3") !? (core.getenv("AWS_ENDPOINT_URL") !? "")
-        let ca = core.getenv("AWS_CA_BUNDLE") !? ""
+        config.access_key = core.getenv("AWS_ACCESS_KEY_ID") ! ""
+        config.secret_key = core.getenv("AWS_SECRET_ACCESS_KEY") ! ""
+        config.session_token = core.getenv("AWS_SESSION_TOKEN") ! ""
+        config.region = core.getenv("AWS_REGION") ! (core.getenv("AWS_DEFAULT_REGION") ! "us-east-1")
+        config.endpoint = core.getenv("AWS_ENDPOINT_URL_S3") ! (core.getenv("AWS_ENDPOINT_URL") ! "")
+        let ca = core.getenv("AWS_CA_BUNDLE") ! ""
         if ca.bytes > 0 : config.ca_file = ca
-        let path_style = (core.getenv("AWS_S3_USE_PATH_STYLE") !? "").trim().lower()
+        let path_style = (core.getenv("AWS_S3_USE_PATH_STYLE") ! "").trim().lower()
         if path_style == "true" || path_style == "1" {
             config.path_style = true
         } else if path_style == "false" || path_style == "0" {

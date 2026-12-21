@@ -13,7 +13,7 @@ fn s3_doc_signer() s3.Signer {
 value DOC_TIME (1369353600)
 
 fn signature_of(auth: String) String {
-    let at = auth.index_of("Signature=") !? 0
+    let at = auth.index_of("Signature=") ! 0
     return auth.range(at + 10, auth.length - at - 10)
 }
 
@@ -129,7 +129,7 @@ test "Signing: botocore PUT with a session token and an encoded key" {
     assert(path == r"/my-bucket/dir/a%20b%2Bc%C3%A9.txt")
     let query = Map[String]{ "uploadId" => "abc/def", "partNumber" => "3" }
     let auth = token_signer().sign("PUT", path, query, headers, hash, TOKEN_TIME)
-    assert((headers.get("x-amz-security-token") !? "") == "session-token-123")
+    assert((headers.get("x-amz-security-token") ! "") == "session-token-123")
     assert(auth == "AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE2/20261004/eu-west-1/s3/aws4_request, SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-meta-owner;x-amz-security-token, Signature=e032b9293e2dbf60e6c0a5aa6481de0ebfbea3ba9fccc11e5ce18555bbf06044")
 }
 

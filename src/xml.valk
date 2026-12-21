@@ -47,7 +47,7 @@ fn parse_xml(text: String) XmlNode !Error {
     while pos < len {
         let ch = text[pos]
         if ch != '<' {
-            let end = text.index_of_byte('<', pos) !? len
+            let end = text.index_of_byte('<', pos) ! len
             if stack.length > 0 : decode_entities(text, pos, end, text_buf) !>
             pos = end
             continue
@@ -107,7 +107,7 @@ fn parse_xml(text: String) XmlNode !Error {
         if nodes > XML_MAX_NODES : xml_error("too many XML elements")
         let node = XmlNode { name: name }
         text_buf.clear()
-        let parent = stack.last() !? null
+        let parent = stack.last() ! null
         if isset(parent) {
             parent.children.append(node)
         } else {
@@ -120,8 +120,8 @@ fn parse_xml(text: String) XmlNode !Error {
         }
         pos = p + 1
     }
-    if stack.length > 0 : xml_error("unterminated element '" + (stack.last() !? XmlNode { name: "" }).name + "'")
-    return root ?! xml_error("no element")
+    if stack.length > 0 : xml_error("unterminated element '" + (stack.last() ! XmlNode { name: "" }).name + "'")
+    return root ?? xml_error("no element")
 }
 
 fn skip_past(text: String, end: String, pos: uint) uint !Error {
@@ -131,7 +131,7 @@ fn skip_past(text: String, end: String, pos: uint) uint !Error {
 
 // Without a namespace prefix
 fn local_name(name: String) String {
-    let colon = name.index_of_byte(':') !? name.length
+    let colon = name.index_of_byte(':') ! name.length
     if colon == name.length : return name
     return name.range(colon + 1, name.length - colon - 1)
 }
@@ -139,13 +139,13 @@ fn local_name(name: String) String {
 fn decode_entities(text: String, from: uint, to: uint, out: ByteBuffer) !Error {
     let pos = from
     while pos < to {
-        let amp = text.index_of_byte('&', pos) !? to
+        let amp = text.index_of_byte('&', pos) ! to
         if amp >= to {
             out.write(text.view(pos, to - pos))
             return
         }
         out.write(text.view(pos, amp - pos))
-        let semi = text.index_of_byte(';', amp) !? to
+        let semi = text.index_of_byte(';', amp) ! to
         if semi >= to : xml_error("unterminated entity")
         let entity = text.range(amp + 1, semi - amp - 1)
         if entity == "amp" {

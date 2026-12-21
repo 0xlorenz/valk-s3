@@ -20,7 +20,7 @@ test "Multipart: put_object above the threshold" {
     let info = c.head_object(bucket, "big") !!
     assert(info.size == data.length)
     assert(info.content_type == "application/x-big")
-    assert((info.metadata.get("m") !? "") == "1")
+    assert((info.metadata.get("m") ! "") == "1")
 }
 
 test "Multipart: put_file small and large" {
