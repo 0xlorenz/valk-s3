@@ -239,3 +239,7 @@ and `make docs` regenerates `docs/api.md` and `docs/api-full.md`. Override the c
 ACL and bucket policy calls, server-side encryption headers beyond passing them in
 `PutOptions.headers`, and the `aws-chunked` streaming signature. Credentials come from the
 config, `set_credentials`, or the environment only, not from `~/.aws` files or instance roles.
+
+## License
+
+[MIT](LICENSE).
