@@ -250,3 +250,281 @@ test "Scripted: explicit Content-Type in options.headers beats guessed file MIME
     let head = fake.request_heads.get(0) !!
     assert(header_from_raw(head, "content-type") == "application/x-custom")
 }
+
+class MockCredsProvider is s3.CredentialsProvider {
+    calls: uint (0)
+    creds: Array[s3.Credentials] (.{})
+    fail_next: bool (false)
+
+    + fn credentials() s3.Credentials !s3.Error {
+        this.calls++
+        if this.fail_next {
+            this.fail_next = false
+            throw .access_denied("STS refresh failed", "ExpiredToken", 403, "req-sts")
+        }
+        let idx = this.calls - 1
+        if idx >= this.creds.length : idx = this.creds.length - 1
+        return this.creds.get(idx) ! s3.Credentials {}
+    }
+}
+
+test "Scripted: CredentialsProvider caching, auto-refresh, and error propagation" {
+    let fake = fake_server().reply(200, "one").reply(200, "two").reply(200, "three").reply(200, "four")
+    let running = co serve(fake)
+    let provider = MockCredsProvider {
+        creds: .{
+            // Far future expiry -> cached across requests
+            s3.Credentials { access_key: "AKIA_FIRST", secret_key: "sec1", session_token: "tok1", expires_at: 4_000_000_000 },
+            // Already expired -> next call triggers refresh
+            s3.Credentials { access_key: "AKIA_SECOND", secret_key: "sec2", session_token: "tok2", expires_at: 1000 },
+            s3.Credentials { access_key: "AKIA_THIRD", secret_key: "sec3", session_token: "tok3", expires_at: 4_000_000_000 }
+        }
+    }
+    let cfg = fake.config()
+    cfg.access_key = ""
+    cfg.secret_key = ""
+    cfg.credentials_provider = provider
+    let c = s3.Client.new(cfg) !!
+
+    assert((c.get_object("b", "k1") !!) == "one")
+    assert((c.get_object("b", "k2") !!) == "two")
+    assert(provider.calls == 1)
+
+    // Force refresh loads AKIA_SECOND (which has expired expires_at=1000)
+    c.refresh_credentials() !!
+    assert(provider.calls == 2)
+
+    // Next request sees expires_at <= now + margin and auto-refreshes to AKIA_THIRD
+    assert((c.get_object("b", "k3") !!) == "three")
+    assert(provider.calls == 3)
+
+    // Presign also uses loaded credentials
+    let ps_url = c.presign_url("GET", "b", "k3") !!
+    assert(ps_url.contains("AKIA_THIRD") && ps_url.contains("X-Amz-Security-Token=tok3"))
+
+    // Provider error propagates
+    provider.fail_next = true
+    let failed = false
+    c.refresh_credentials() ! if E is .access_denied && E.s3_code == "ExpiredToken" : failed = true
+    assert(failed)
+
+    // set_credentials clears the provider
+    c.set_credentials("AKIA_MANUAL", "sec_manual") !!
+    assert((c.get_object("b", "k4") !!) == "four")
+    assert(await running)
+
+    assert(header_from_raw(fake.request_heads.get(0) !!, "authorization").contains("Credential=AKIA_FIRST/"))
+    assert(header_from_raw(fake.request_heads.get(0) !!, "x-amz-security-token") == "tok1")
+    assert(header_from_raw(fake.request_heads.get(2) !!, "authorization").contains("Credential=AKIA_THIRD/"))
+    assert(header_from_raw(fake.request_heads.get(2) !!, "x-amz-security-token") == "tok3")
+    assert(header_from_raw(fake.request_heads.get(3) !!, "authorization").contains("Credential=AKIA_MANUAL/"))
+}
+
+test "Scripted: SSE (AES256, KMS, SSE-C), object headers, tagging, SHA1 checksum, and checksum_mode" {
+    let fake = fake_server()
+        .reply_with(200, "", "ETag", "\"e1\"")
+        .reply_with(200, "", "ETag", "\"e2\"")
+        .reply_with(200, "", "ETag", "\"e3\"")
+        .reply(200, "<CopyObjectResult><ETag>\"e4\"</ETag></CopyObjectResult>")
+    let r5 = FakeResponse {
+        status: 200
+        body: "secret-data"
+        headers: .{
+            "ETag" => "\"e3\""
+            "Content-Length" => "11"
+            "x-amz-server-side-encryption" => "aws:kms"
+            "x-amz-server-side-encryption-aws-kms-key-id" => "arn:aws:kms:us-east-1:123:key/abc"
+            "x-amz-checksum-crc32" => "crc32val=="
+            "x-amz-checksum-crc32c" => "crc32cval=="
+            "x-amz-checksum-sha1" => "sha1val=="
+            "x-amz-checksum-sha256" => "sha256val=="
+        }
+    }
+    fake.responses.append(r5)
+    let running = co serve(fake)
+    let c = s3.Client.new(fake.config()) !!
+
+    // 1. AES256 + storage_class + cache_control + content_disposition + content_encoding + tagging + sha1 checksum
+    c.put_object("b", "k1", "hello", s3.PutOptions {
+        content_type: "text/plain"
+        cache_control: "public, max-age=3600"
+        content_disposition: "attachment; filename=k1.txt"
+        content_encoding: "gzip"
+        storage_class: "STANDARD_IA"
+        sse: s3.ServerSideEncryption.aes256
+        tagging: .{ "env" => "prod", "team" => "core" }
+        checksum: s3.ChecksumAlgorithm.sha1
+    }) !!
+
+    // 2. KMS key id (implies aws:kms)
+    c.put_object("b", "k2", "hello", s3.PutOptions {
+        sse_kms_key_id: "alias/my-key"
+    }) !!
+
+    // 3. SSE-C PUT & COPY & GET with checksum_mode
+    let key32 = "0123456789abcdef0123456789abcdef"
+    let src32 = "fedcba9876543210fedcba9876543210"
+    c.put_object("b", "k3", "secret-data", s3.PutOptions { sse_customer_key: key32 }) !!
+    c.copy_object_with("b", "k3", "b", "k4", s3.CopyOptions {
+        storage_class: "GLACIER"
+        sse_customer_key: key32
+        source_sse_customer_key: src32
+    }) !!
+    let buf = ByteBuffer.new()
+    let info = c.get_object_in("b", "k3", buf, s3.GetOptions {
+        checksum_mode: true
+        sse_customer_key: key32
+    }) !!
+    assert(await running)
+
+    let h1 = fake.request_heads.get(0) !!
+    assert(header_from_raw(h1, "cache-control") == "public, max-age=3600")
+    assert(header_from_raw(h1, "content-disposition") == "attachment; filename=k1.txt")
+    assert(header_from_raw(h1, "content-encoding") == "gzip")
+    assert(header_from_raw(h1, "x-amz-storage-class") == "STANDARD_IA")
+    assert(header_from_raw(h1, "x-amz-server-side-encryption") == "AES256")
+    assert(header_from_raw(h1, "x-amz-tagging") == "env=prod&team=core")
+    assert(header_from_raw(h1, "x-amz-checksum-sha1") == "qvTGHdzF6KLavt4PO0gs2a6pQ00=")
+
+    let h2 = fake.request_heads.get(1) !!
+    assert(header_from_raw(h2, "x-amz-server-side-encryption") == "aws:kms")
+    assert(header_from_raw(h2, "x-amz-server-side-encryption-aws-kms-key-id") == "alias/my-key")
+
+    let h3 = fake.request_heads.get(2) !!
+    assert(header_from_raw(h3, "x-amz-server-side-encryption-customer-algorithm") == "AES256")
+    assert(header_from_raw(h3, "x-amz-server-side-encryption-customer-key") == crypto.base64_encode(key32))
+    assert(header_from_raw(h3, "x-amz-server-side-encryption-customer-key-md5").length > 0)
+
+    let h4 = fake.request_heads.get(3) !!
+    assert(header_from_raw(h4, "x-amz-storage-class") == "GLACIER")
+    assert(header_from_raw(h4, "x-amz-copy-source-server-side-encryption-customer-algorithm") == "AES256")
+    assert(header_from_raw(h4, "x-amz-copy-source-server-side-encryption-customer-key") == crypto.base64_encode(src32))
+
+    let h5 = fake.request_heads.get(4) !!
+    assert(header_from_raw(h5, "x-amz-checksum-mode") == "ENABLED")
+    assert(header_from_raw(h5, "x-amz-server-side-encryption-customer-algorithm") == "AES256")
+    assert(info.sse == "aws:kms")
+    assert(info.sse_kms_key_id == "arn:aws:kms:us-east-1:123:key/abc")
+    assert(info.checksum_crc32 == "crc32val==")
+    assert(info.checksum_crc32c == "crc32cval==")
+    assert(info.checksum_sha1 == "sha1val==")
+    assert(info.checksum_sha256 == "sha256val==")
+}
+
+test "Scripted: bucket CORS, Lifecycle, and Tagging" {
+    let cors_xml = "<CORSConfiguration><CORSRule><ID>r1</ID><AllowedOrigin>https://app.example.com</AllowedOrigin><AllowedMethod>GET</AllowedMethod><AllowedMethod>PUT</AllowedMethod><AllowedHeader>*</AllowedHeader><ExposeHeader>ETag</ExposeHeader><MaxAgeSeconds>3600</MaxAgeSeconds></CORSRule></CORSConfiguration>"
+    let lc_xml = "<LifecycleConfiguration><Rule><ID>expire-logs</ID><Filter><Prefix>logs/</Prefix></Filter><Status>Enabled</Status><Expiration><Days>30</Days></Expiration><NoncurrentVersionExpiration><NoncurrentDays>7</NoncurrentDays></NoncurrentVersionExpiration><AbortIncompleteMultipartUpload><DaysAfterInitiation>3</DaysAfterInitiation></AbortIncompleteMultipartUpload></Rule><Rule><ID>disabled-rule</ID><Prefix>tmp/</Prefix><Status>Disabled</Status><Expiration><ExpiredObjectDeleteMarker>true</ExpiredObjectDeleteMarker></Expiration></Rule></LifecycleConfiguration>"
+    let tag_xml = "<Tagging><TagSet><Tag><Key>env</Key><Value>staging</Value></Tag></TagSet></Tagging>"
+
+    let fake = fake_server()
+        .reply(200)
+        .reply(200, cors_xml)
+        .reply(204)
+        .reply(200)
+        .reply(200, lc_xml)
+        .reply(204)
+        .reply(200)
+        .reply(200, tag_xml)
+        .reply(204)
+    let running = co serve(fake)
+    let c = s3.Client.new(fake.config()) !!
+
+    c.put_bucket_cors("b", Array[s3.CorsRule]{
+        s3.CorsRule {
+            id: "r1"
+            allowed_origins: .{ "https://app.example.com" }
+            allowed_methods: .{ "GET", "PUT" }
+            allowed_headers: .{ "*" }
+            expose_headers: .{ "ETag" }
+            max_age_seconds: 3600
+        }
+    }) !!
+    let cors = c.get_bucket_cors("b") !!
+    assert(cors.length == 1)
+    let cr = cors.get(0) !!
+    assert(cr.id == "r1" && cr.max_age_seconds == 3600)
+    assert(cr.allowed_origins.join(",") == "https://app.example.com")
+    assert(cr.allowed_methods.join(",") == "GET,PUT")
+    assert(cr.expose_headers.join(",") == "ETag")
+    c.delete_bucket_cors("b") !!
+
+    c.put_bucket_lifecycle("b", Array[s3.LifecycleRule]{
+        s3.LifecycleRule {
+            id: "expire-logs"
+            prefix: "logs/"
+            enabled: true
+            expiration_days: 30
+            noncurrent_expiration_days: 7
+            abort_incomplete_multipart_days: 3
+        }
+    }) !!
+    let lc = c.get_bucket_lifecycle("b") !!
+    assert(lc.length == 2)
+    let r0 = lc.get(0) !!
+    assert(r0.id == "expire-logs" && r0.prefix == "logs/" && r0.enabled && r0.expiration_days == 30 && r0.noncurrent_expiration_days == 7 && r0.abort_incomplete_multipart_days == 3)
+    let r1 = lc.get(1) !!
+    assert(r1.id == "disabled-rule" && r1.prefix == "tmp/" && !r1.enabled && r1.expired_object_delete_marker)
+    c.delete_bucket_lifecycle("b") !!
+
+    c.put_bucket_tagging("b", Map[String]{ "env" => "staging" }) !!
+    let tags = c.get_bucket_tagging("b") !!
+    assert((tags.get("env") ! "") == "staging")
+    c.delete_bucket_tagging("b") !!
+
+    assert(await running)
+    assert((fake.request_bodies.get(0) !!).contains("<MaxAgeSeconds>3600</MaxAgeSeconds>"))
+    assert(header_from_raw(fake.request_heads.get(0) !!, "content-md5").length > 0)
+    assert((fake.request_bodies.get(3) !!).contains("<DaysAfterInitiation>3</DaysAfterInitiation>"))
+    assert(fake.requests.get(2) !! == "DELETE /b?cors=")
+    assert(fake.requests.get(5) !! == "DELETE /b?lifecycle=")
+    assert(fake.requests.get(8) !! == "DELETE /b?tagging=")
+}
+
+test "Scripted: each_object, list_all_versions, each_object_version, and HTTP-date Retry-After" {
+    let p1 = "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>t2</NextContinuationToken><Contents><Key>a</Key><Size>1</Size></Contents><Contents><Key>b</Key><Size>2</Size></Contents></ListBucketResult>"
+    let p2 = "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>c</Key><Size>3</Size></Contents></ListBucketResult>"
+    let vp1 = "<ListVersionsResult><IsTruncated>true</IsTruncated><NextKeyMarker>k1</NextKeyMarker><NextVersionIdMarker>v1</NextVersionIdMarker><Version><Key>k1</Key><VersionId>v1</VersionId><IsLatest>false</IsLatest><Size>10</Size></Version></ListVersionsResult>"
+    let vp2 = "<ListVersionsResult><IsTruncated>false</IsTruncated><Version><Key>k1</Key><VersionId>v2</VersionId><IsLatest>true</IsLatest><Size>20</Size></Version><DeleteMarker><Key>k2</Key><VersionId>dm1</VersionId><IsLatest>true</IsLatest></DeleteMarker></ListVersionsResult>"
+
+    let fake = fake_server()
+        .reply(200, p1)
+        .reply(200, p2)
+        .reply(200, p1)
+        .reply(200, vp1)
+        .reply(200, vp2)
+        .reply(200, vp1)
+        .reply_with(429, SLOW_DOWN, "Retry-After", "Sun, 06 Nov 1994 08:49:37 GMT")
+        .reply_with(503, SLOW_DOWN, "Retry-After", "Sun, 06 Nov xxxx 08:49:37 GMT")
+        .reply(200, "ok-after-date")
+    let running = co serve(fake)
+    let c = s3.Client.new(fake.config()) !!
+
+    let seen = Array[String]{}
+    c.each_object("b", fn(obj: s3.ObjectInfo) bool {
+        seen.append(obj.key)
+        return true
+    }) !!
+    assert(seen.join(",") == "a,b,c")
+
+    // Early stop after first item never fetches page 2
+    let stopped = Array[String]{}
+    c.each_object("b", fn(obj: s3.ObjectInfo) bool {
+        stopped.append(obj.key)
+        return false
+    }) !!
+    assert(stopped.join(",") == "a")
+
+    let all_v = c.list_all_versions("b") !!
+    assert(all_v.versions.length == 2 && all_v.delete_markers.length == 1)
+
+    let v_seen = Array[String]{}
+    c.each_object_version("b", fn(v: s3.ObjectVersion) bool {
+        v_seen.append(v.version_id)
+        return false
+    }) !!
+    assert(v_seen.join(",") == "v1")
+
+    // Past IMF-fixdate Retry-After + malformed IMF-fixdate fallback both succeed
+    assert((c.get_object("b", "retry-date") !!) == "ok-after-date")
+    assert(await running)
+}

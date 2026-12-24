@@ -1,0 +1,216 @@
+extend Client {
+    /// Returns the CORS rules configured on `bucket` (`GetBucketCors`).
+    + fn get_bucket_cors(bucket: String) Array[CorsRule] !Error {
+        validate_bucket(bucket) !>
+        let res = this.call(Request { method: "GET", bucket: bucket, query: Map[String]{ "cors" => "" } }) !>
+        let root = parse_xml(res.body) !>
+        let rules = Array[CorsRule]{}
+        each root.all("CORSRule") as node {
+            let rule = CorsRule {
+                id: node.text_of("ID")
+                max_age_seconds: node.text_of("MaxAgeSeconds").to_uint() ! 0
+            }
+            each node.all("AllowedOrigin") as n : rule.allowed_origins.append(n.text)
+            each node.all("AllowedMethod") as n : rule.allowed_methods.append(n.text)
+            each node.all("AllowedHeader") as n : rule.allowed_headers.append(n.text)
+            each node.all("ExposeHeader") as n : rule.expose_headers.append(n.text)
+            rules.append(rule)
+        }
+        return rules
+    }
+
+    /// Replaces the CORS configuration on `bucket` (`PutBucketCors`).
+    + fn put_bucket_cors(bucket: String, rules: Array[CorsRule]) !Error {
+        validate_bucket(bucket) !>
+        if rules.length == 0 : throw .invalid("At least one CORS rule is required (use delete_bucket_cors to remove CORS)")
+        let body = ByteBuffer.new(rules.length * 160 + 64)
+        body.write("<CORSConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">")
+        each rules as rule {
+            if rule.allowed_origins.length == 0 : throw .invalid("Each CORS rule requires at least one allowed_origin")
+            if rule.allowed_methods.length == 0 : throw .invalid("Each CORS rule requires at least one allowed_method")
+            body.write("<CORSRule>")
+            if rule.id.length > 0 : write_xml_elem(body, "ID", rule.id)
+            each rule.allowed_origins as o : write_xml_elem(body, "AllowedOrigin", o)
+            each rule.allowed_methods as m : write_xml_elem(body, "AllowedMethod", m)
+            each rule.allowed_headers as h : write_xml_elem(body, "AllowedHeader", h)
+            each rule.expose_headers as h : write_xml_elem(body, "ExposeHeader", h)
+            if rule.max_age_seconds > 0 {
+                body.write("<MaxAgeSeconds>")
+                body.write_uint_ascii(rule.max_age_seconds)
+                body.write("</MaxAgeSeconds>")
+            }
+            body.write("</CORSRule>")
+        }
+        body.write("</CORSConfiguration>")
+        let text = body.into_string()
+        let req = Request { method: "PUT", bucket: bucket, query: Map[String]{ "cors" => "" }, body: text }
+        req.headers.set("content-md5", md5_base64(text))
+        req.headers.set("content-type", "application/xml")
+        this.call(req) !>
+    }
+
+    /// Removes the CORS configuration from `bucket` (`DeleteBucketCors`).
+    + fn delete_bucket_cors(bucket: String) !Error {
+        validate_bucket(bucket) !>
+        this.call(Request { method: "DELETE", bucket: bucket, query: Map[String]{ "cors" => "" } }) !>
+    }
+
+    /// Returns the lifecycle rules configured on `bucket` (`GetBucketLifecycleConfiguration`).
+    + fn get_bucket_lifecycle(bucket: String) Array[LifecycleRule] !Error {
+        validate_bucket(bucket) !>
+        let res = this.call(Request { method: "GET", bucket: bucket, query: Map[String]{ "lifecycle" => "" } }) !>
+        let root = parse_xml(res.body) !>
+        let rules = Array[LifecycleRule]{}
+        each root.all("Rule") as node {
+            let prefix = node.text_of("Prefix")
+            let filter = node.child("Filter")
+            if isset(filter) {
+                let fp = filter.text_of("Prefix")
+                if fp.length > 0 {
+                    prefix = fp
+                } else {
+                    let and_node = filter.child("And")
+                    if isset(and_node) {
+                        let ap = and_node.text_of("Prefix")
+                        if ap.length > 0 : prefix = ap
+                    }
+                }
+            }
+            let rule = LifecycleRule {
+                id: node.text_of("ID")
+                prefix: prefix
+                enabled: node.text_of("Status") != "Disabled"
+            }
+            let exp = node.child("Expiration")
+            if isset(exp) {
+                rule.expiration_days = exp.text_of("Days").to_uint() ! 0
+                rule.expiration_date = exp.text_of("Date")
+                rule.expired_object_delete_marker = exp.text_of("ExpiredObjectDeleteMarker") == "true"
+            }
+            let nce = node.child("NoncurrentVersionExpiration")
+            if isset(nce) {
+                rule.noncurrent_expiration_days = nce.text_of("NoncurrentDays").to_uint() ! 0
+            }
+            let aimu = node.child("AbortIncompleteMultipartUpload")
+            if isset(aimu) {
+                rule.abort_incomplete_multipart_days = aimu.text_of("DaysAfterInitiation").to_uint() ! 0
+            }
+            rules.append(rule)
+        }
+        return rules
+    }
+
+    /// Replaces the lifecycle configuration on `bucket` (`PutBucketLifecycleConfiguration`).
+    + fn put_bucket_lifecycle(bucket: String, rules: Array[LifecycleRule]) !Error {
+        validate_bucket(bucket) !>
+        if rules.length == 0 : throw .invalid("At least one lifecycle rule is required (use delete_bucket_lifecycle to remove lifecycle)")
+        let body = ByteBuffer.new(rules.length * 200 + 64)
+        body.write("<LifecycleConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">")
+        each rules as rule {
+            body.write("<Rule>")
+            if rule.id.length > 0 : write_xml_elem(body, "ID", rule.id)
+            if rule.prefix.length > 0 {
+                body.write("<Filter>")
+                write_xml_elem(body, "Prefix", rule.prefix)
+                body.write("</Filter>")
+            } else {
+                body.write("<Filter/>")
+            }
+            body.write(rule.enabled ? "<Status>Enabled</Status>" : "<Status>Disabled</Status>")
+            if rule.expiration_days > 0 || rule.expiration_date.length > 0 || rule.expired_object_delete_marker {
+                body.write("<Expiration>")
+                if rule.expiration_days > 0 {
+                    body.write("<Days>")
+                    body.write_uint_ascii(rule.expiration_days)
+                    body.write("</Days>")
+                }
+                if rule.expiration_date.length > 0 : write_xml_elem(body, "Date", rule.expiration_date)
+                if rule.expired_object_delete_marker : body.write("<ExpiredObjectDeleteMarker>true</ExpiredObjectDeleteMarker>")
+                body.write("</Expiration>")
+            }
+            if rule.noncurrent_expiration_days > 0 {
+                body.write("<NoncurrentVersionExpiration><NoncurrentDays>")
+                body.write_uint_ascii(rule.noncurrent_expiration_days)
+                body.write("</NoncurrentDays></NoncurrentVersionExpiration>")
+            }
+            if rule.abort_incomplete_multipart_days > 0 {
+                body.write("<AbortIncompleteMultipartUpload><DaysAfterInitiation>")
+                body.write_uint_ascii(rule.abort_incomplete_multipart_days)
+                body.write("</DaysAfterInitiation></AbortIncompleteMultipartUpload>")
+            }
+            body.write("</Rule>")
+        }
+        body.write("</LifecycleConfiguration>")
+        let text = body.into_string()
+        let req = Request { method: "PUT", bucket: bucket, query: Map[String]{ "lifecycle" => "" }, body: text }
+        req.headers.set("content-md5", md5_base64(text))
+        req.headers.set("content-type", "application/xml")
+        this.call(req) !>
+    }
+
+    /// Removes the lifecycle configuration from `bucket` (`DeleteBucketLifecycle`).
+    + fn delete_bucket_lifecycle(bucket: String) !Error {
+        validate_bucket(bucket) !>
+        this.call(Request { method: "DELETE", bucket: bucket, query: Map[String]{ "lifecycle" => "" } }) !>
+    }
+
+    /// Returns the tags attached to `bucket` (`GetBucketTagging`).
+    + fn get_bucket_tagging(bucket: String) Map[String] !Error {
+        validate_bucket(bucket) !>
+        let res = this.call(Request { method: "GET", bucket: bucket, query: Map[String]{ "tagging" => "" } }) !>
+        let root = parse_xml(res.body) !>
+        return parse_tagset(root)
+    }
+
+    /// Replaces the tags on `bucket` (`PutBucketTagging`).
+    + fn put_bucket_tagging(bucket: String, tags: Map[String]) !Error {
+        validate_bucket(bucket) !>
+        let text = build_tagging_xml(tags)
+        let req = Request { method: "PUT", bucket: bucket, query: Map[String]{ "tagging" => "" }, body: text }
+        req.headers.set("content-md5", md5_base64(text))
+        req.headers.set("content-type", "application/xml")
+        this.call(req) !>
+    }
+
+    /// Removes all tags from `bucket` (`DeleteBucketTagging`).
+    + fn delete_bucket_tagging(bucket: String) !Error {
+        validate_bucket(bucket) !>
+        this.call(Request { method: "DELETE", bucket: bucket, query: Map[String]{ "tagging" => "" } }) !>
+    }
+}
+
+fn write_xml_elem(out: ByteBuffer, tag: String, value: String) {
+    out.write_byte('<')
+    out.write(tag)
+    out.write_byte('>')
+    xml_escape(out, value)
+    out.write("</")
+    out.write(tag)
+    out.write_byte('>')
+}
+
+fn parse_tagset(root: XmlNode) Map[String] {
+    let tags = Map[String]{}
+    let tagset = root.child("TagSet")
+    if isset(tagset) {
+        each tagset.all("Tag") as tag {
+            let k = tag.text_of("Key")
+            if k.length > 0 : tags.set(k, tag.text_of("Value"))
+        }
+    }
+    return tags
+}
+
+fn build_tagging_xml(tags: Map[String]) String {
+    let body = ByteBuffer.new(tags.length * 64 + 64)
+    body.write("<Tagging><TagSet>")
+    each tags as v, k {
+        body.write("<Tag><Key>")
+        xml_escape(body, k)
+        body.write("</Key><Value>")
+        xml_escape(body, v)
+        body.write("</Value></Tag>")
+    }
+    body.write("</TagSet></Tagging>")
+    return body.into_string()
+}

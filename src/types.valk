@@ -6,8 +6,20 @@
     crc32
     /// Castagnoli CRC-32C (`x-amz-checksum-crc32c`).
     crc32c
+    /// SHA-1 (`x-amz-checksum-sha1`).
+    sha1
     /// SHA-256 (`x-amz-checksum-sha256`).
     sha256
+}
+
+/// Server-side encryption mode for stored objects.
++ enum ServerSideEncryption {
+    /// No explicit `x-amz-server-side-encryption` header (uses bucket default).
+    none
+    /// S3-managed AES-256 encryption (`AES256`).
+    aes256
+    /// AWS KMS-managed encryption (`aws:kms`).
+    kms
 }
 
 /// Whether a server-side copy keeps the source object's metadata or replaces it.
@@ -20,8 +32,8 @@
 
 /// What is known about a stored object.
 ///
-/// `head_object` and the downloads fill in everything but `storage_class`; a listing fills in
-/// `key`, `size`, `etag`, `last_modified` and `storage_class`.
+/// `head_object` and the downloads fill in everything available from response headers; a listing
+/// fills in `key`, `size`, `etag`, `last_modified` and `storage_class`.
 + class ObjectInfo {
     + key: String ("")
     /// The size in bytes; for a ranged download, the size of the part that was sent.
@@ -44,6 +56,18 @@
     + content_disposition: String ("")
     /// The `Content-Encoding` header stored with the object.
     + content_encoding: String ("")
+    /// Server-side encryption algorithm (`x-amz-server-side-encryption`), e.g. `AES256` or `aws:kms`.
+    + sse: String ("")
+    /// KMS key id (`x-amz-server-side-encryption-aws-kms-key-id`), when encrypted with KMS.
+    + sse_kms_key_id: String ("")
+    /// Base64 CRC-32 checksum (`x-amz-checksum-crc32`), when returned by the server.
+    + checksum_crc32: String ("")
+    /// Base64 CRC-32C checksum (`x-amz-checksum-crc32c`), when returned by the server.
+    + checksum_crc32c: String ("")
+    /// Base64 SHA-1 checksum (`x-amz-checksum-sha1`), when returned by the server.
+    + checksum_sha1: String ("")
+    /// Base64 SHA-256 checksum (`x-amz-checksum-sha256`), when returned by the server.
+    + checksum_sha256: String ("")
     /// The user metadata (`x-amz-meta-*` headers), by lowercase name without the prefix.
     + metadata: Map[String] (.{})
 }
@@ -53,10 +77,25 @@
     /// The `Content-Type` stored with the object. Empty lets `put_file` guess it from the file
     /// extension; the server stores `binary/octet-stream` or similar for the others.
     + content_type: String ("")
+    /// The `Cache-Control` header stored with the object.
+    + cache_control: String ("")
+    /// The `Content-Disposition` header stored with the object.
+    + content_disposition: String ("")
+    /// The `Content-Encoding` header stored with the object.
+    + content_encoding: String ("")
+    /// Storage class (`x-amz-storage-class`), e.g. `STANDARD_IA`, `GLACIER`, `INTELLIGENT_TIERING`.
+    + storage_class: String ("")
+    /// Server-side encryption mode (`AES256` or `aws:kms`).
+    + sse: ServerSideEncryption (ServerSideEncryption.none)
+    /// Optional KMS key ID or ARN (`x-amz-server-side-encryption-aws-kms-key-id`); implies `aws:kms`.
+    + sse_kms_key_id: String ("")
+    /// Optional raw 32-byte AES-256 customer-provided encryption key (SSE-C).
+    + sse_customer_key: String ("")
+    /// Object tags sent inline as `x-amz-tagging`.
+    + tagging: Map[String] (.{})
     /// User metadata, sent as `x-amz-meta-<name>` headers. Names are stored in lowercase.
     + metadata: Map[String] (.{})
-    /// Other headers to send, such as `Cache-Control`, `Content-Disposition`, `x-amz-acl` or
-    /// `x-amz-storage-class`.
+    /// Other headers to send, such as `x-amz-acl` or custom vendor headers.
     + headers: Map[String] (.{})
     /// Conditional write: succeed only if the existing object's ETag matches (`If-Match`).
     + if_match: String ("")
@@ -84,6 +123,10 @@
     + if_unmodified_since: String ("")
     /// Specific object version id to read (`versionId`).
     + version_id: String ("")
+    /// When true, sends `x-amz-checksum-mode: ENABLED` so S3 returns stored checksum headers.
+    + checksum_mode: bool (false)
+    /// Optional raw 32-byte AES-256 customer-provided encryption key (SSE-C).
+    + sse_customer_key: String ("")
     /// Extra request headers.
     + headers: Map[String] (.{})
 }
@@ -94,9 +137,25 @@
     + metadata_directive: MetadataDirective (MetadataDirective.copy)
     /// The `Content-Type` of the destination when `metadata_directive` is `replace`.
     + content_type: String ("")
+    /// The `Cache-Control` of the destination when `metadata_directive` is `replace`.
+    + cache_control: String ("")
+    /// The `Content-Disposition` of the destination when `metadata_directive` is `replace`.
+    + content_disposition: String ("")
+    /// The `Content-Encoding` of the destination when `metadata_directive` is `replace`.
+    + content_encoding: String ("")
+    /// Storage class for the destination (`x-amz-storage-class`).
+    + storage_class: String ("")
+    /// Server-side encryption mode for the destination (`AES256` or `aws:kms`).
+    + sse: ServerSideEncryption (ServerSideEncryption.none)
+    /// Optional KMS key ID or ARN for the destination; implies `aws:kms`.
+    + sse_kms_key_id: String ("")
+    /// Optional raw 32-byte AES-256 customer key (SSE-C) for encrypting the destination.
+    + sse_customer_key: String ("")
+    /// Optional raw 32-byte AES-256 customer key (SSE-C) for decrypting the source object.
+    + source_sse_customer_key: String ("")
     /// User metadata for the destination when `metadata_directive` is `replace`.
     + metadata: Map[String] (.{})
-    /// Extra headers such as `x-amz-storage-class`, `x-amz-acl`, `Cache-Control`.
+    /// Extra headers such as `x-amz-acl`.
     + headers: Map[String] (.{})
     /// Specific version id of the source object to copy.
     + source_version_id: String ("")
@@ -131,6 +190,10 @@
     + source_if_modified_since: String ("")
     /// Copy only if the source was not modified since (`x-amz-copy-source-if-unmodified-since`).
     + source_if_unmodified_since: String ("")
+    /// Optional raw 32-byte AES-256 customer key (SSE-C) for the destination upload.
+    + sse_customer_key: String ("")
+    /// Optional raw 32-byte AES-256 customer key (SSE-C) for decrypting the source object.
+    + source_sse_customer_key: String ("")
 }
 
 /// Settings for `presign_url`.
@@ -153,6 +216,78 @@
     + response_content_disposition: String ("")
     /// Overrides the `Cache-Control` response header returned on download.
     + response_cache_control: String ("")
+}
+
+/// A custom policy condition for `presign_post`.
++ union PostCondition {
+    /// Exact match: `{"field": "value"}`.
+    eq(String, String)
+    /// Prefix match: `["starts-with", "$field", "prefix"]` (leading `$` added automatically if omitted).
+    starts_with(String, String)
+    /// Upload size range in bytes: `["content-length-range", min, max]`.
+    content_length_range(uint, uint)
+}
+
+/// Settings for `presign_post` (browser direct multipart form uploads).
++ class PresignPostOptions {
+    /// How long the POST policy remains valid, from 1 to 604800 seconds (7 days).
+    + expires_seconds: uint (3600)
+    /// When true, uses `["starts-with", "$key", key]` so the uploader may append a filename suffix.
+    + key_starts_with: bool (false)
+    /// Exact `Content-Type` required and added to `PresignedPost.fields`.
+    + content_type: String ("")
+    /// Prefix match `["starts-with", "$Content-Type", prefix]` (e.g. `"image/"`).
+    + content_type_starts_with: String ("")
+    /// Minimum allowed upload size in bytes when `max_content_length` is set.
+    + min_content_length: uint (0)
+    /// Maximum allowed upload size in bytes; non-zero adds `["content-length-range", min, max]`.
+    + max_content_length: uint (0)
+    /// User metadata (`x-amz-meta-<name>`) required in the policy and added to `fields`.
+    + metadata: Map[String] (.{})
+    /// Extra exact-match form fields (e.g. `acl`, `Cache-Control`, `success_action_status`)
+    /// required in the policy and added to `fields`.
+    + fields: Map[String] (.{})
+    /// Additional custom policy conditions (such as `starts_with` constraints).
+    + conditions: Array[PostCondition] (.{})
+}
+
+/// A presigned POST upload target and form fields for direct browser uploads.
++ class PresignedPost {
+    /// The bucket URL to POST `multipart/form-data` to.
+    + url: String ("")
+    /// Form fields that must be submitted before the `file` field (`key`, `policy`,
+    /// `x-amz-algorithm`, `x-amz-credential`, `x-amz-date`, `x-amz-signature`, etc.).
+    + fields: Map[String] (.{})
+    /// The raw JSON policy document (before base64 encoding).
+    + policy: String ("")
+}
+
+/// A CORS rule for `get_bucket_cors` and `put_bucket_cors`.
++ class CorsRule {
+    + id: String ("")
+    + allowed_origins: Array[String] (.{})
+    + allowed_methods: Array[String] (.{})
+    + allowed_headers: Array[String] (.{})
+    + expose_headers: Array[String] (.{})
+    + max_age_seconds: uint (0)
+}
+
+/// A lifecycle rule for `get_bucket_lifecycle` and `put_bucket_lifecycle`.
++ class LifecycleRule {
+    + id: String ("")
+    /// Key prefix this rule applies to; empty applies to all objects in the bucket.
+    + prefix: String ("")
+    + enabled: bool (true)
+    /// Expire current object versions after this many days (0 = unset).
+    + expiration_days: uint (0)
+    /// Expire current object versions on this ISO-8601 UTC date (e.g. `2027-01-01T00:00:00Z`).
+    + expiration_date: String ("")
+    /// Remove expired object delete markers when no versions remain.
+    + expired_object_delete_marker: bool (false)
+    /// Expire noncurrent object versions after this many days (0 = unset).
+    + noncurrent_expiration_days: uint (0)
+    /// Abort incomplete multipart uploads after this many days (0 = unset).
+    + abort_incomplete_multipart_days: uint (0)
 }
 
 /// Settings for one page of `list_objects`.
@@ -212,6 +347,8 @@
     + checksum_crc32: String ("")
     /// Optional base64 CRC-32C checksum of the part (when using `ChecksumAlgorithm.crc32c`).
     + checksum_crc32c: String ("")
+    /// Optional base64 SHA-1 checksum of the part (when using `ChecksumAlgorithm.sha1`).
+    + checksum_sha1: String ("")
     /// Optional base64 SHA-256 checksum of the part (when using `ChecksumAlgorithm.sha256`).
     + checksum_sha256: String ("")
 }

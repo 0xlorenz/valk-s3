@@ -46,6 +46,8 @@ class Request {
     signer: Signer
     scheme: String
     host: String
+    - credentials_loaded: bool (true)
+    - credentials_expires_at: uint (0)
 
     /// Returns a client for `config`. Throws `invalid` when the endpoint, region, credentials,
     /// or part-size settings cannot be used.
@@ -90,13 +92,56 @@ class Request {
             }
             scheme: u.scheme
             host: u.host_with_port()
+            credentials_loaded: !isset(config.credentials_provider)
         }
     }
 
     /// Replaces the credentials used to sign future requests without dropping the client's
-    /// connection pool. Pass empty strings for all three to send requests unsigned.
+    /// connection pool. Clears any configured `credentials_provider`. Pass empty strings for
+    /// all three to send requests unsigned.
     + fn set_credentials(access_key: String, secret_key: String, session_token: String ("")) !Error {
         validate_credentials(access_key, secret_key, session_token) !>
+        this.config.credentials_provider = null
+        this.credentials_loaded = true
+        this.credentials_expires_at = 0
+        this.apply_credentials(access_key, secret_key, session_token)
+    }
+
+    /// Sets or clears the dynamic `CredentialsProvider` without dropping the connection pool.
+    + fn set_credentials_provider(provider: ?CredentialsProvider) {
+        this.config.credentials_provider = provider
+        this.credentials_loaded = !isset(provider)
+        this.credentials_expires_at = 0
+    }
+
+    /// Immediately fetches fresh credentials from `Config.credentials_provider` and applies them.
+    /// Does nothing when no provider is configured.
+    + fn refresh_credentials() !Error {
+        let provider = this.config.credentials_provider
+        if !isset(provider) : return
+        let creds = provider.credentials() !>
+        validate_credentials(creds.access_key, creds.secret_key, creds.session_token) !>
+        this.apply_credentials(creds.access_key, creds.secret_key, creds.session_token)
+        this.credentials_expires_at = creds.expires_at
+        this.credentials_loaded = true
+    }
+
+    fn ensure_credentials() !Error {
+        let provider = this.config.credentials_provider
+        if !isset(provider) : return
+        if !this.credentials_loaded || this.credentials_expires_at == 0 {
+            this.refresh_credentials() !>
+            return
+        }
+        let now = time.unix_ms() / 1000
+        let margin = this.config.credentials_refresh_margin_seconds
+        let deadline = now.checked_add(margin) ! uint.$max
+        if deadline >= this.credentials_expires_at {
+            this.refresh_credentials() !>
+        }
+    }
+
+    fn apply_credentials(access_key: String, secret_key: String, session_token: String) {
         this.config.access_key = access_key
         this.config.secret_key = secret_key
         this.config.session_token = session_token
@@ -129,6 +174,7 @@ class Request {
     // Signs and sends a request; any status comes back as a response.
     // Builds a fresh header map per attempt so retries never sign stale headers.
     fn send(req: Request) http.ClientResponse !Error {
+        this.ensure_credentials() !>
         let host, path = this.location(req.bucket, req.key)
         let headers = Map[String]{}
         each req.headers as v, k {
@@ -274,7 +320,7 @@ fn is_retryable_status(status: u16) bool {
     return status == 408 || status == 429 || status == 500 || status == 502 || status == 503 || status == 504
 }
 
-// Honors numeric `Retry-After` (capped at 60 s), otherwise jittered exponential backoff:
+// Honors numeric or IMF-fixdate `Retry-After` (capped at 60 s), otherwise jittered exponential backoff:
 // [50..100] ms, [100..200] ms, [200..400] ms, ..., [3200..6400] ms
 fn retry_pause(attempt: uint, retry_after: String) {
     let trimmed = retry_after.trim()
@@ -285,12 +331,77 @@ fn retry_pause(attempt: uint, retry_after: String) {
             if ms > 0 : time.sleep_ms(ms)
             return
         }
+        let target = parse_http_date_unix(trimmed)
+        if target != uint.$max {
+            let now = time.unix_ms() / 1000
+            if target > now {
+                let delta = target - now
+                let ms = delta > MAX_RETRY_AFTER_MS / 1000 ? MAX_RETRY_AFTER_MS : delta * 1000
+                if ms > 0 : time.sleep_ms(ms)
+            }
+            return
+        }
     }
     let shift: uint = attempt < 6 ? attempt : 6
     let base: uint = 100 << shift
     let half = base / 2
     let jitter = random.below(half + 1)
     time.sleep_ms(half + jitter)
+}
+
+// Parses RFC 7231 IMF-fixdate ("Sun, 06 Nov 1994 08:49:37 GMT") to Unix seconds, or uint.$max
+fn parse_http_date_unix(s: local &[u8]) uint {
+    if s.length != 29 : return uint.$max
+    if s[3] != ',' || s[4] != ' ' || s[7] != ' ' || s[11] != ' ' || s[16] != ' ' || s[19] != ':' || s[22] != ':' || s[25] != ' ' : return uint.$max
+    if s[26] != 'G' || s[27] != 'M' || s[28] != 'T' : return uint.$max
+    let day = parse_dec(s, 5, 2)
+    let month = parse_month(s, 8)
+    let year = parse_dec(s, 12, 4)
+    let hour = parse_dec(s, 17, 2)
+    let min = parse_dec(s, 20, 2)
+    let sec = parse_dec(s, 23, 2)
+    if day == 0 || day > 31 || month == 0 || year < 1970 || year > 9999 || hour > 23 || min > 59 || sec > 60 : return uint.$max
+    // Days since 1970-01-01 (Howard Hinnant's algorithm)
+    let y = month <= 2 ? year - 1 : year
+    let era = y / 400
+    let yoe = y - era * 400
+    let mp = month > 2 ? month - 3 : month + 9
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    let days = era * 146097 + doe
+    if days < 719468 : return uint.$max
+    return (days - 719468) * 86400 + hour * 3600 + min * 60 + sec
+}
+
+fn parse_dec(s: local &[u8], offset: uint, count: uint) uint {
+    let v: uint = 0
+    let i: uint = 0
+    while i < count {
+        let ch = s[offset + i]
+        if ch < '0' || ch > '9' : return uint.$max
+        v = v * 10 + (ch - '0').to(uint)
+        i++
+    }
+    return v
+}
+
+fn parse_month(s: local &[u8], at: uint) uint {
+    let a = s[at]
+    let b = s[at + 1]
+    let c = s[at + 2]
+    if a == 'J' && b == 'a' && c == 'n' : return 1
+    if a == 'F' && b == 'e' && c == 'b' : return 2
+    if a == 'M' && b == 'a' && c == 'r' : return 3
+    if a == 'A' && b == 'p' && c == 'r' : return 4
+    if a == 'M' && b == 'a' && c == 'y' : return 5
+    if a == 'J' && b == 'u' && c == 'n' : return 6
+    if a == 'J' && b == 'u' && c == 'l' : return 7
+    if a == 'A' && b == 'u' && c == 'g' : return 8
+    if a == 'S' && b == 'e' && c == 'p' : return 9
+    if a == 'O' && b == 'c' && c == 't' : return 10
+    if a == 'N' && b == 'o' && c == 'v' : return 11
+    if a == 'D' && b == 'e' && c == 'c' : return 12
+    return 0
 }
 
 // Throws the error an S3 error answer describes

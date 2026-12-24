@@ -12,6 +12,8 @@ Namespaces: [main](#main)
 ```js
 // The SHA-256 of an empty body, as lowercase hex.
 + value EMPTY_SHA256 ("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+// The payload hash (`x-amz-content-sha256`) of an `aws-chunked` streaming SigV4 upload.
++ value STREAMING_PAYLOAD ("STREAMING-AWS4-HMAC-SHA256-PAYLOAD")
 // The payload hash of a request whose body is not signed.
 + value UNSIGNED_PAYLOAD ("UNSIGNED-PAYLOAD")
 ```
@@ -20,9 +22,11 @@ Namespaces: [main](#main)
 
 ```js
 // Additional integrity checksum sent with an upload (AWS S3 flexible checksums).
-+ enum ChecksumAlgorithm { none, crc32, crc32c, sha256 }
++ enum ChecksumAlgorithm { none, crc32, crc32c, sha1, sha256 }
 // Whether a server-side copy keeps the source object's metadata or replaces it.
 + enum MetadataDirective { copy, replace }
+// Server-side encryption mode for stored objects.
++ enum ServerSideEncryption { none, aes256, kms }
 ```
 
 ## Functions for 'main'
@@ -30,10 +34,16 @@ Namespaces: [main](#main)
 ```js
 // Returns the time as `x-amz-date` writes it: `20130524T000000Z`.
 + fn amz_date(unix_seconds: uint) String
+// Writes `unix_seconds` in `x-amz-date` format (`20130524T000000Z`, 16 bytes) into `out` without allocating, and returns 16. Throws `invalid` when `out` has fewer than 16 bytes.
++ fn amz_date_in(unix_seconds: uint, out: local mut &[u8]) uint !Error
 // Returns the query parameters encoded and sorted as a signature expects; also a valid query string to send.
 + fn canonical_query(query: Map[String]) String
+// Writes the canonical query string for `query` directly into `out` and returns the number of bytes written.
++ fn canonical_query_into(query: Map[String], out: Writer) uint !io:IoError
 // Returns the SHA-256 of `data` as lowercase hex, the form a payload hash takes in a signature.
 + fn sha256_hex(data: local &[u8]) String
+// Writes the SHA-256 of `data` as 64 lowercase hex bytes into `out` without allocating and returns 64. Throws `invalid` when `out` has fewer than 64 bytes.
++ fn sha256_hex_in(data: local &[u8], out: local mut &[u8]) uint !Error
 // Returns `text` percent-encoded the way AWS signatures expect: everything but `A-Z a-z 0-9 - . _ ~` becomes `%XX`, and `/` too unless `keep_slash` is set, as for an object key in a path.
 + fn uri_encode(text: String, keep_slash: bool (false)) String
 // Writes `data` percent-encoded as `uri_encode` does into the fixed slice `out` without allocating, and returns the number of bytes written. Throws `invalid` when `out` is too small.
@@ -50,6 +60,29 @@ Namespaces: [main](#main)
     + creation_date: String
     + name: String
     + region: String
+}
+```
+
+```js
+// Signs and frames chunks of an AWS SigV4 streaming upload (`STREAMING-AWS4-HMAC-SHA256-PAYLOAD`).
++ class ChunkSigner {
+    // The `Authorization` header value for the initial HTTP request.
+    ~ authorization: String
+    // The rolling signature of the most recently signed chunk (starts at `seed_signature`).
+    ~ current_signature: String
+    // The seed signature from the HTTP request headers.
+    ~ seed_signature: String
+
+    // Returns the exact encoded byte length (`Content-Length`) of an `aws-chunked` payload of `decoded_length` bytes split into chunks of `chunk_size` bytes (minimum 1).
+    + static fn encoded_size(decoded_length: uint, chunk_size: uint) uint
+    // Writes the terminating 0-byte chunk (`0;chunk-signature=<sig>\r\n\r\n`) into `out`.
+    + fn finish_into(out: Writer) uint !io:IoError
+    // Resets the rolling signature state so this `ChunkSigner` can be reused for another upload using the same derived signing key (same day, region, service, secret key).
+    + fn reset(amz_date_str: String, seed_signature: String) void
+    // Computes the SigV4 chunk signature for `data`, advances `current_signature`, and returns it.
+    + fn sign_chunk(data: local &[u8]) String
+    // Signs `data` and writes one `aws-chunked` frame (`<hex-len>;chunk-signature=<sig>\r\n<data>\r\n`) into `out`, returning the number of bytes written.
+    + fn write_chunk_into(data: local &[u8], out: Writer) uint !io:IoError
 }
 ```
 
@@ -72,7 +105,7 @@ Namespaces: [main](#main)
     + fn copy_object(from_bucket: String, from_key: String, bucket: String, key: String, options: ?PutOptions (null)) String !Error
     // Copies an object of any size (including > 5 GiB) inside the service using concurrent `UploadPartCopy` requests, pinned to the source object's ETag for consistency.
     + fn copy_object_multipart(from_bucket: String, from_key: String, bucket: String, key: String, options: ?CopyOptions (null)) String !Error
-    // Copies an object inside the service with full control over `CopyOptions`, including `metadata_directive` (`copy` or `replace`), `source_version_id`, and conditional headers.
+    // Copies an object inside the service with full control over `CopyOptions`, including `metadata_directive` (`copy` or `replace`), `source_version_id`, SSE, and conditional headers.
     + fn copy_object_with(from_bucket: String, from_key: String, bucket: String, key: String, options: ?CopyOptions (null)) String !Error
     // Creates a bucket. In regions other than `us-east-1` and `auto`, sends a `LocationConstraint` for the client's region. Throws `response` with `s3_code` `BucketAlreadyOwnedByYou` or `BucketAlreadyExists` when the name is taken.
     + fn create_bucket(bucket: String) void !Error
@@ -80,6 +113,12 @@ Namespaces: [main](#main)
     + fn create_multipart_upload(bucket: String, key: String, options: ?PutOptions (null)) String !Error
     // Deletes a bucket, which must be empty.
     + fn delete_bucket(bucket: String) void !Error
+    // Removes the CORS configuration from `bucket` (`DeleteBucketCors`).
+    + fn delete_bucket_cors(bucket: String) void !Error
+    // Removes the lifecycle configuration from `bucket` (`DeleteBucketLifecycle`).
+    + fn delete_bucket_lifecycle(bucket: String) void !Error
+    // Removes all tags from `bucket` (`DeleteBucketTagging`).
+    + fn delete_bucket_tagging(bucket: String) void !Error
     // Deletes the object `key` (or a specific `version_id`). Deleting a key that does not exist is not an error.
     + fn delete_object(bucket: String, key: String, version_id: String ("")) void !Error
     // Removes all tags from the object `key` (or a specific `version_id`).
@@ -88,6 +127,16 @@ Namespaces: [main](#main)
     + fn delete_object_versions(bucket: String, objects: Array[ObjectIdentifier]) Array[DeleteFailure] !Error
     // Deletes many objects, up to 1000 per request, and returns the keys that could not be deleted. Keys that do not exist count as deleted.
     + fn delete_objects(bucket: String, keys: Array[String]) Array[DeleteFailure] !Error
+    // Walks every object matching `options` page by page without allocating a combined array, calling `visit` for each object. Return `false` from `visit` to stop early.
+    + fn each_object(bucket: String, visit: local fn(ObjectInfo)(bool), options: ?ListOptions (null)) void !Error
+    // Walks every object version matching `options` page by page, calling `visit` for each version. Return `false` from `visit` to stop early.
+    + fn each_object_version(bucket: String, visit: local fn(ObjectVersion)(bool), options: ?ListVersionsOptions (null)) void !Error
+    // Returns the CORS rules configured on `bucket` (`GetBucketCors`).
+    + fn get_bucket_cors(bucket: String) Array[CorsRule] !Error
+    // Returns the lifecycle rules configured on `bucket` (`GetBucketLifecycleConfiguration`).
+    + fn get_bucket_lifecycle(bucket: String) Array[LifecycleRule] !Error
+    // Returns the tags attached to `bucket` (`GetBucketTagging`).
+    + fn get_bucket_tagging(bucket: String) Map[String] !Error
     // Returns the versioning status of `bucket`: `"Enabled"`, `"Suspended"`, or `""` when versioning has never been enabled.
     + fn get_bucket_versioning(bucket: String) String !Error
     // Downloads the object `key` into the file at `path`, and returns what is known about the object.
@@ -106,6 +155,8 @@ Namespaces: [main](#main)
     + fn head_object(bucket: String, key: String, options: ?GetOptions (null)) ObjectInfo !Error
     // Returns every key under `prefix`, reading page after page. With a `delimiter`, keys below it are grouped into `prefixes` instead.
     + fn list_all(bucket: String, prefix: String (""), delimiter: String ("")) ListPage !Error
+    // Returns every object version and delete marker under `prefix`, reading page after page.
+    + fn list_all_versions(bucket: String, prefix: String (""), delimiter: String ("")) ListVersionsPage !Error
     // Returns the names of the buckets the credentials own.
     + fn list_buckets() Array[String] !Error
     // Returns the buckets the credentials own, including each bucket's `creation_date`.
@@ -136,10 +187,18 @@ Namespaces: [main](#main)
     + fn presign_get(bucket: String, key: String, expires_seconds: uint (3600)) String
     // Returns a validated presigned URL for a `HEAD` request on `key`.
     + fn presign_head(bucket: String, key: String, expires_seconds: uint (3600)) String !Error
+    // Generates a presigned POST policy and form fields (`PresignedPost`) for direct browser `multipart/form-data` uploads to `bucket` under `key`.
+    + fn presign_post(bucket: String, key: String, options: ?PresignPostOptions (null)) PresignedPost !Error
     // Returns a URL that uploads the object `key` with a `PUT` request without credentials until it expires, at most 7 days (604800 seconds) from now.
     + fn presign_put(bucket: String, key: String, expires_seconds: uint (3600)) String
     // Returns a validated presigned URL for any HTTP `method` (such as `GET`, `PUT`, `HEAD`, `DELETE`), supporting custom query parameters (e.g. `response-content-disposition`) and signed headers (e.g. `content-type`, `content-md5`, `x-amz-meta-*`).
     + fn presign_url(method: String, bucket: String, key: String, options: ?PresignOptions (null)) String !Error
+    // Replaces the CORS configuration on `bucket` (`PutBucketCors`).
+    + fn put_bucket_cors(bucket: String, rules: Array[CorsRule]) void !Error
+    // Replaces the lifecycle configuration on `bucket` (`PutBucketLifecycleConfiguration`).
+    + fn put_bucket_lifecycle(bucket: String, rules: Array[LifecycleRule]) void !Error
+    // Replaces the tags on `bucket` (`PutBucketTagging`).
+    + fn put_bucket_tagging(bucket: String, tags: Map[String]) void !Error
     // Sets the versioning status of `bucket` to `"Enabled"` or `"Suspended"`.
     + fn put_bucket_versioning(bucket: String, status: String) void !Error
     // Stores raw bytes `data` as the object `key` and returns its ETag.
@@ -152,8 +211,12 @@ Namespaces: [main](#main)
     + fn put_object_tagging(bucket: String, key: String, tags: Map[String], version_id: String ("")) void !Error
     // Uploads everything `reader` gives as the object `key` and returns its ETag.
     + fn put_stream(bucket: String, key: String, reader: Reader, options: ?PutOptions (null)) String !Error
-    // Replaces the credentials used to sign future requests without dropping the client's connection pool. Pass empty strings for all three to send requests unsigned.
+    // Immediately fetches fresh credentials from `Config.credentials_provider` and applies them. Does nothing when no provider is configured.
+    + fn refresh_credentials() void !Error
+    // Replaces the credentials used to sign future requests without dropping the client's connection pool. Clears any configured `credentials_provider`. Pass empty strings for all three to send requests unsigned.
     + fn set_credentials(access_key: String, secret_key: String, session_token: String ("")) void !Error
+    // Sets or clears the dynamic `CredentialsProvider` without dropping the connection pool.
+    + fn set_credentials_provider(provider: ?CredentialsProvider) void
     // Uploads one part (`part_number` in `1 ..= 10000`) of an explicit multipart upload and returns the `CompletedPart` to pass to `complete_multipart_upload`.
     + fn upload_part(bucket: String, key: String, upload_id: String, part_number: uint, data: local &[u8], options: ?PutOptions (null)) CompletedPart !Error
     // Copies a byte range (or whole object) from `from_bucket`/`from_key` into one part (`part_number` in `1 ..= 10000`) of an in-progress multipart upload (`UploadPartCopy`).
@@ -168,6 +231,8 @@ Namespaces: [main](#main)
     + checksum_crc32: String
     // Optional base64 CRC-32C checksum of the part (when using `ChecksumAlgorithm.crc32c`).
     + checksum_crc32c: String
+    // Optional base64 SHA-1 checksum of the part (when using `ChecksumAlgorithm.sha1`).
+    + checksum_sha1: String
     // Optional base64 SHA-256 checksum of the part (when using `ChecksumAlgorithm.sha256`).
     + checksum_sha256: String
     // ETag returned by `upload_part` or `upload_part_copy`.
@@ -184,6 +249,10 @@ Namespaces: [main](#main)
     + access_key: String
     // A PEM file with the certificate authority to check the server against, for a self-signed certificate.
     + ca_file: ?String
+    // Optional dynamic credentials provider for automatic credential refresh (e.g. STS/IAM).
+    + credentials_provider: ?CredentialsProvider
+    // Seconds before `Credentials.expires_at` to proactively refresh credentials from `credentials_provider`.
+    + credentials_refresh_margin_seconds: uint
     // How many ranged GETs run at the same time for large downloads (`get_file`, `get_object_in` and `get_object`). Set above 1 to enable parallel ranged downloads verified with `If-Match` against the object's ETag.
     + download_concurrency: uint
     // The size of each byte range in a parallel download (and the default chunk size of `ObjectReader`), between 1 KiB and 5 GiB.
@@ -225,9 +294,15 @@ Namespaces: [main](#main)
 ```js
 // Settings for `copy_object_with` and `copy_object_multipart`.
 + class CopyOptions {
+    // The `Cache-Control` of the destination when `metadata_directive` is `replace`.
+    + cache_control: String
+    // The `Content-Disposition` of the destination when `metadata_directive` is `replace`.
+    + content_disposition: String
+    // The `Content-Encoding` of the destination when `metadata_directive` is `replace`.
+    + content_encoding: String
     // The `Content-Type` of the destination when `metadata_directive` is `replace`.
     + content_type: String
-    // Extra headers such as `x-amz-storage-class`, `x-amz-acl`, `Cache-Control`.
+    // Extra headers such as `x-amz-acl`.
     + headers: Map[String]
     // Conditional destination write: succeed only if destination ETag matches (`If-Match`).
     + if_match: String
@@ -245,8 +320,18 @@ Namespaces: [main](#main)
     + source_if_none_match: String
     // Copy only if the source was not modified since (`x-amz-copy-source-if-unmodified-since`).
     + source_if_unmodified_since: String
+    // Optional raw 32-byte AES-256 customer key (SSE-C) for decrypting the source object.
+    + source_sse_customer_key: String
     // Specific version id of the source object to copy.
     + source_version_id: String
+    // Server-side encryption mode for the destination (`AES256` or `aws:kms`).
+    + sse: ServerSideEncryption
+    // Optional raw 32-byte AES-256 customer key (SSE-C) for encrypting the destination.
+    + sse_customer_key: String
+    // Optional KMS key ID or ARN for the destination; implies `aws:kms`.
+    + sse_kms_key_id: String
+    // Storage class for the destination (`x-amz-storage-class`).
+    + storage_class: String
 }
 ```
 
@@ -265,8 +350,46 @@ Namespaces: [main](#main)
     + source_if_none_match: String
     // Copy only if the source was not modified since (`x-amz-copy-source-if-unmodified-since`).
     + source_if_unmodified_since: String
+    // Optional raw 32-byte AES-256 customer key (SSE-C) for decrypting the source object.
+    + source_sse_customer_key: String
     // Specific version id of the source object to copy.
     + source_version_id: String
+    // Optional raw 32-byte AES-256 customer key (SSE-C) for the destination upload.
+    + sse_customer_key: String
+}
+```
+
+```js
+// A CORS rule for `get_bucket_cors` and `put_bucket_cors`.
++ class CorsRule {
+    + allowed_headers: Array[String]
+    + allowed_methods: Array[String]
+    + allowed_origins: Array[String]
+    + expose_headers: Array[String]
+    + id: String
+    + max_age_seconds: uint
+}
+```
+
+```js
+// Static or temporary AWS credentials returned by a `CredentialsProvider`.
++ class Credentials {
+    // The access key id; empty sends requests unsigned.
+    + access_key: String
+    // Optional Unix timestamp in seconds when these credentials expire.
+    + expires_at: uint
+    // The secret access key.
+    + secret_key: String
+    // The token of temporary credentials (STS/IAM role), sent as `x-amz-security-token`.
+    + session_token: String
+}
+```
+
+```js
+// Supplies fresh credentials on demand for `Client` (for STS, IAM roles, or rotating keys).
++ interface CredentialsProvider {
+    // Returns the credentials to use for signing requests.
+    + fn credentials() Credentials !Error
 }
 ```
 
@@ -313,6 +436,8 @@ Namespaces: [main](#main)
 ```js
 // Settings for a download or `head_object`.
 + class GetOptions {
+    // When true, sends `x-amz-checksum-mode: ENABLED` so S3 returns stored checksum headers.
+    + checksum_mode: bool
     // Extra request headers.
     + headers: Map[String]
     // Only return the object if its ETag matches (`If-Match`).
@@ -327,8 +452,30 @@ Namespaces: [main](#main)
     + length: uint
     // The first byte to download.
     + offset: uint
+    // Optional raw 32-byte AES-256 customer-provided encryption key (SSE-C).
+    + sse_customer_key: String
     // Specific object version id to read (`versionId`).
     + version_id: String
+}
+```
+
+```js
+// A lifecycle rule for `get_bucket_lifecycle` and `put_bucket_lifecycle`.
++ class LifecycleRule {
+    // Abort incomplete multipart uploads after this many days (0 = unset).
+    + abort_incomplete_multipart_days: uint
+    + enabled: bool
+    // Expire current object versions on this ISO-8601 UTC date (e.g. `2027-01-01T00:00:00Z`).
+    + expiration_date: String
+    // Expire current object versions after this many days (0 = unset).
+    + expiration_days: uint
+    // Remove expired object delete markers when no versions remain.
+    + expired_object_delete_marker: bool
+    + id: String
+    // Expire noncurrent object versions after this many days (0 = unset).
+    + noncurrent_expiration_days: uint
+    // Key prefix this rule applies to; empty applies to all objects in the bucket.
+    + prefix: String
 }
 ```
 
@@ -467,6 +614,14 @@ Namespaces: [main](#main)
 + class ObjectInfo {
     // The `Cache-Control` header stored with the object.
     + cache_control: String
+    // Base64 CRC-32 checksum (`x-amz-checksum-crc32`), when returned by the server.
+    + checksum_crc32: String
+    // Base64 CRC-32C checksum (`x-amz-checksum-crc32c`), when returned by the server.
+    + checksum_crc32c: String
+    // Base64 SHA-1 checksum (`x-amz-checksum-sha1`), when returned by the server.
+    + checksum_sha1: String
+    // Base64 SHA-256 checksum (`x-amz-checksum-sha256`), when returned by the server.
+    + checksum_sha256: String
     // The `Content-Disposition` header stored with the object.
     + content_disposition: String
     // The `Content-Encoding` header stored with the object.
@@ -481,6 +636,10 @@ Namespaces: [main](#main)
     + metadata: Map[String]
     // The size in bytes; for a ranged download, the size of the part that was sent.
     + size: uint
+    // Server-side encryption algorithm (`x-amz-server-side-encryption`), e.g. `AES256` or `aws:kms`.
+    + sse: String
+    // KMS key id (`x-amz-server-side-encryption-aws-kms-key-id`), when encrypted with KMS.
+    + sse_kms_key_id: String
     + storage_class: String
     // The total size of the object in bytes; for a ranged download (206), parsed from `Content-Range`, otherwise equal to `size`.
     + total_size: uint
@@ -544,6 +703,15 @@ Namespaces: [main](#main)
 ```
 
 ```js
+// A custom policy condition for `presign_post`.
++ union PostCondition {
+    eq(String, String)
+    starts_with(String, String)
+    content_length_range(uint, uint)
+}
+```
+
+```js
 // Settings for `presign_url`.
 + class PresignOptions {
     // Signs the `Content-MD5` header so the client using the URL must send matching content.
@@ -568,15 +736,57 @@ Namespaces: [main](#main)
 ```
 
 ```js
+// Settings for `presign_post` (browser direct multipart form uploads).
++ class PresignPostOptions {
+    // Additional custom policy conditions (such as `starts_with` constraints).
+    + conditions: Array[PostCondition]
+    // Exact `Content-Type` required and added to `PresignedPost.fields`.
+    + content_type: String
+    // Prefix match `["starts-with", "$Content-Type", prefix]` (e.g. `"image/"`).
+    + content_type_starts_with: String
+    // How long the POST policy remains valid, from 1 to 604800 seconds (7 days).
+    + expires_seconds: uint
+    // Extra exact-match form fields (e.g. `acl`, `Cache-Control`, `success_action_status`) required in the policy and added to `fields`.
+    + fields: Map[String]
+    // When true, uses `["starts-with", "$key", key]` so the uploader may append a filename suffix.
+    + key_starts_with: bool
+    // Maximum allowed upload size in bytes; non-zero adds `["content-length-range", min, max]`.
+    + max_content_length: uint
+    // User metadata (`x-amz-meta-<name>`) required in the policy and added to `fields`.
+    + metadata: Map[String]
+    // Minimum allowed upload size in bytes when `max_content_length` is set.
+    + min_content_length: uint
+}
+```
+
+```js
+// A presigned POST upload target and form fields for direct browser uploads.
++ class PresignedPost {
+    // Form fields that must be submitted before the `file` field (`key`, `policy`, `x-amz-algorithm`, `x-amz-credential`, `x-amz-date`, `x-amz-signature`, etc.).
+    + fields: Map[String]
+    // The raw JSON policy document (before base64 encoding).
+    + policy: String
+    // The bucket URL to POST `multipart/form-data` to.
+    + url: String
+}
+```
+
+```js
 // Settings for an upload or a copy.
 + class PutOptions {
+    // The `Cache-Control` header stored with the object.
+    + cache_control: String
     // Computes and sends an AWS S3 flexible checksum header on uploads.
     + checksum: ChecksumAlgorithm
+    // The `Content-Disposition` header stored with the object.
+    + content_disposition: String
+    // The `Content-Encoding` header stored with the object.
+    + content_encoding: String
     // Computes and sends `Content-MD5` on single-part uploads and multipart parts.
     + content_md5: bool
     // The `Content-Type` stored with the object. Empty lets `put_file` guess it from the file extension; the server stores `binary/octet-stream` or similar for the others.
     + content_type: String
-    // Other headers to send, such as `Cache-Control`, `Content-Disposition`, `x-amz-acl` or `x-amz-storage-class`.
+    // Other headers to send, such as `x-amz-acl` or custom vendor headers.
     + headers: Map[String]
     // Conditional write: succeed only if the existing object's ETag matches (`If-Match`).
     + if_match: String
@@ -584,11 +794,21 @@ Namespaces: [main](#main)
     + if_none_match: String
     // User metadata, sent as `x-amz-meta-<name>` headers. Names are stored in lowercase.
     + metadata: Map[String]
+    // Server-side encryption mode (`AES256` or `aws:kms`).
+    + sse: ServerSideEncryption
+    // Optional raw 32-byte AES-256 customer-provided encryption key (SSE-C).
+    + sse_customer_key: String
+    // Optional KMS key ID or ARN (`x-amz-server-side-encryption-aws-kms-key-id`); implies `aws:kms`.
+    + sse_kms_key_id: String
+    // Storage class (`x-amz-storage-class`), e.g. `STANDARD_IA`, `GLACIER`, `INTELLIGENT_TIERING`.
+    + storage_class: String
+    // Object tags sent inline as `x-amz-tagging`.
+    + tagging: Map[String]
 }
 ```
 
 ```js
-// Signs requests with AWS Signature Version 4, in an `Authorization` header or in the query string of a presigned URL.
+// Signs requests with AWS Signature Version 4, in an `Authorization` header, in the query string of a presigned URL, for presigned POST policies, or for `aws-chunked` streaming.
 + class Signer {
     + access_key: String
     + region: String
@@ -599,9 +819,19 @@ Namespaces: [main](#main)
 
     // Returns the canonical request the signature is computed over; for comparing with what a server reports when it rejects a signature.
     + fn canonical_request(method: String, path: String, query: ?Map[String], headers: Map[String], payload_hash: String) String
+    // Initializes an `aws-chunked` streaming SigV4 signer (`STREAMING-AWS4-HMAC-SHA256-PAYLOAD`).
+    + fn chunk_signer(method: String, path: String, query: ?Map[String], headers: Map[String], decoded_length: uint, unix_seconds: uint) ChunkSigner
     // Returns the query string of a presigned URL, signature included, without the `?`.
     + fn presign(method: String, host: String, path: String, query: ?Map[String], expires_seconds: uint, unix_seconds: uint, headers: ?Map[String] (null)) String
+    // Writes the query string of a presigned URL (without `?`) directly into `out` and returns the number of bytes written.
+    + fn presign_into(method: String, host: String, path: String, query: ?Map[String], expires_seconds: uint, unix_seconds: uint, out: Writer, headers: ?Map[String] (null)) uint !io:IoError
+    // Builds and signs a presigned POST policy (`PresignedPost`) for `bucket` and `key` at `unix_seconds`. Sets `fields` and `policy`; callers (such as `Client.presign_post`) set `url`.
+    + fn presign_post(bucket: String, key: String, expires_seconds: uint, unix_seconds: uint, options: ?PresignPostOptions (null)) PresignedPost !Error
     // Returns the `Authorization` header value for a request.
     + fn sign(method: String, path: String, query: ?Map[String], headers: Map[String], payload_hash: String, unix_seconds: uint) String
+    // Writes the `Authorization` header value for a request directly into `out` and returns the number of bytes written.
+    + fn sign_into(method: String, path: String, query: ?Map[String], headers: Map[String], payload_hash: String, unix_seconds: uint, out: Writer) uint !io:IoError
+    // Signs a base64-encoded POST policy document with AWS SigV4 and returns the lowercase hex signature.
+    + fn sign_post_policy(policy_base64: local &[u8], unix_seconds: uint) String
 }
 ```

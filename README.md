@@ -1,12 +1,13 @@
 # valk-s3
 
 An S3 client for [Valk](https://valk-lang.dev): AWS S3 and S3-compatible services such as
-MinIO, Cloudflare R2, DigitalOcean Spaces and Backblaze B2. Uploads, downloads, parallel ranged
-downloads, streaming readers and writers, automatic and explicit multipart uploads, >5 GiB
-server-side copies, listings, versioning, object tagging, presigned URLs and buckets, signed
-with AWS Signature Version 4.
+MinIO, Cloudflare R2, DigitalOcean Spaces, Backblaze B2, Tigris and RustFS. Uploads, downloads,
+parallel ranged downloads, streaming readers and writers, automatic and explicit multipart
+uploads, >5 GiB server-side copies, listings, versioning, object/bucket tagging, bucket CORS
+and lifecycle, SSE (`AES256`, `aws:kms`, SSE-C), presigned URLs, presigned POST policies, and
+`aws-chunked` streaming signatures, signed with AWS Signature Version 4.
 
-Requires Valk 0.10.0 or newer.
+Requires Valk 0.12.0 or newer.
 
 ## Install
 
@@ -60,17 +61,22 @@ s3.Config { endpoint: "https://s3.us-west-004.backblazeb2.com", region: "us-west
 `AWS_CA_BUNDLE` and `AWS_S3_USE_PATH_STYLE`. Without keys, requests go out unsigned, which
 public buckets accept.
 
-Long-running services using temporary STS/IAM credentials can rotate credentials in place
-without dropping the connection pool:
+Long-running services using temporary STS/IAM credentials can rotate credentials manually or
+automatically via a `CredentialsProvider`:
 
 ```rust
+// Manual rotation in place without dropping the connection pool
 client.set_credentials(new_access_key, new_secret_key, new_session_token) ! panic(E.message)
+
+// Or implement s3.CredentialsProvider on Config.credentials_provider:
+// Client caches Credentials until `expires_at - credentials_refresh_margin_seconds` (default 60s)
+// and refreshes automatically before signing. Call client.refresh_credentials() to force a refresh.
 ```
 
 Other settings: `timeout_ms` (per-I/O timeout), `total_timeout_ms` (optional overall deadline
 per attempt), `retries` (retries broken connections, timeouts, and HTTP 408, 429, 500, 502,
-503 and 504 with jittered exponential backoff and `Retry-After` support), `verify_tls`,
-`ca_file`, and the multipart / parallel-download settings below.
+503 and 504 with jittered exponential backoff and numeric or HTTP-date `Retry-After` support),
+`verify_tls`, `ca_file`, and the multipart / parallel-download settings below.
 
 ## Simple & High-Performance APIs
 
@@ -84,8 +90,9 @@ streaming APIs:
 | Download to memory | `get_object(bucket, key)` | `get_object_in(bucket, key, buf: ByteBuffer)` (reuses buffer capacity) |
 | Streaming download | `get_file` / `get_object_into(writer)` | `open_reader` (`ObjectReader`: pull-based `io.Reader` + `io.Seeker` + `io.Closer`) |
 | Large downloads | Single stream (`download_concurrency: 1`) | Parallel ranged GETs (`download_concurrency > 1`, `If-Match` ETag-verified) |
+| Listing | `list_objects` / `list_all` | `each_object(bucket, local fn)` / `objects` (`ObjectIterator`) |
 | Multipart control | Automatic above `multipart_threshold` | `create_multipart_upload`, `upload_part`, `upload_part_copy`, `complete_multipart_upload`, `abort_multipart_upload`, `list_multipart_uploads`, `list_parts` |
-| URI encoding | `uri_encode(text)` | `uri_encode_into(bytes, out: io.Writer)` / `uri_encode_in(bytes, out: local mut &[u8])` |
+| Signing & encoding | `Signer.sign` / `presign` / `uri_encode` / `amz_date` / `sha256_hex` | `sign_into` / `presign_into` / `ChunkSigner` / `uri_encode_into` / `uri_encode_in` / `amz_date_in` / `sha256_hex_in` / `canonical_query_into` |
 
 ## Uploads
 
@@ -103,10 +110,12 @@ writer.write(chunk2) ! panic("write failed")
 let etag = writer.finish() ! panic(E.message)
 ```
 
-`PutOptions` sets `content_type`, user `metadata` (`x-amz-meta-*`), extra `headers`,
-conditional writes (`if_match`, `if_none_match` such as `"*"` for atomic create),
-`content_md5: true`, and AWS S3 flexible checksums (`checksum: s3.ChecksumAlgorithm.crc32` /
-`.crc32c` / `.sha256`).
+`PutOptions` sets `content_type`, `cache_control`, `content_disposition`, `content_encoding`,
+`storage_class`, server-side encryption (`sse: s3.ServerSideEncryption.aes256` / `.kms`,
+`sse_kms_key_id`, or 32-byte `sse_customer_key` for SSE-C), inline `tagging` (`x-amz-tagging`),
+user `metadata` (`x-amz-meta-*`), extra `headers`, conditional writes (`if_match`,
+`if_none_match` such as `"*"` for atomic create), `content_md5: true`, and AWS S3 flexible
+checksums (`checksum: s3.ChecksumAlgorithm.crc32` / `.crc32c` / `.sha1` / `.sha256`).
 
 Anything larger than `multipart_threshold` (16 MiB) goes up as a multipart upload in parts of
 `part_size` (8 MiB), `upload_concurrency` (4) parts at a time. Failed multipart uploads are
@@ -120,11 +129,12 @@ orchestrated uploads, use `create_multipart_upload`, `upload_part`, `upload_part
 // <= 5 GiB (automatically falls back to multipart copy if the server reports EntityTooLarge)
 client.copy_object(from_bucket, from_key, bucket, key)
 
-// Fine-grained copy: preserve or replace metadata, copy a specific source version, conditional headers
+// Fine-grained copy: preserve or replace metadata, copy a specific source version, SSE, conditional headers
 client.copy_object_with(from_bucket, from_key, bucket, key, s3.CopyOptions {
     metadata_directive: s3.MetadataDirective.copy
     source_version_id: vid
-    headers: .{ "x-amz-storage-class" => "STANDARD_IA" }
+    storage_class: "STANDARD_IA"
+    sse: s3.ServerSideEncryption.aes256
 })
 
 // Explicit concurrent multipart copy (> 5 GiB, ETag-pinned via If-Match)
@@ -154,18 +164,26 @@ so an existing local file is never truncated or deleted if the download fails. S
 parallel ranged GETs verified by `If-Match` against the object's ETag.
 
 `GetOptions` supports byte ranges (`offset`, `length`), conditional reads (`if_match`,
-`if_none_match`, `if_modified_since`, `if_unmodified_since`), `version_id` and custom `headers`.
+`if_none_match`, `if_modified_since`, `if_unmodified_since`), `version_id`, `checksum_mode`
+(`x-amz-checksum-mode: ENABLED`), `sse_customer_key` (SSE-C), and custom `headers`.
 `head_object` returns `ObjectInfo` (`size`, `total_size`, `etag`, `content_type`,
 `last_modified`, `version_id`, `cache_control`, `content_disposition`, `content_encoding`,
-`metadata`) without downloading the body, and `object_exists` checks existence.
+`sse`, `sse_kms_key_id`, `checksum_crc32`, `checksum_crc32c`, `checksum_sha1`,
+`checksum_sha256`, `metadata`) without downloading the body, and `object_exists` checks existence.
 
 ## Listing, Versioning & Tagging
 
 `list_objects` returns one page of up to 1000 keys (using `encoding-type=url` for safe
-round-tripping of special characters), `list_all` fetches every page, and `objects` /
-`objects_with` stream one page at a time via `ObjectIterator`:
+round-tripping of special characters), `list_all` fetches every page, `each_object` streams
+with a zero-allocation `local fn` callback, and `objects` / `objects_with` stream one page at a
+time via `ObjectIterator`:
 
 ```rust
+client.each_object("my-bucket", fn(obj: s3.ObjectInfo) bool {
+    println(obj.key)
+    return true // return false to stop early
+}, s3.ListOptions { prefix: "logs/" }) ! panic(E.message)
+
 let iter = client.objects_with("my-bucket", s3.ListOptions { prefix: "logs/", start_after: "logs/2026-01" })
 while true {
     let obj = iter.next() ! panic(E.message)
@@ -176,7 +194,8 @@ while true {
 
 Object versioning and tagging:
 - `get_bucket_versioning`, `put_bucket_versioning`, `list_object_versions`,
-  `delete_object(bucket, key, version_id)`, `delete_object_versions(bucket, ids)`
+  `list_all_versions`, `each_object_version`, `delete_object(bucket, key, version_id)`,
+  `delete_object_versions(bucket, ids)`
 - `get_object_tagging`, `put_object_tagging`, `delete_object_tagging`
 
 ## Deleting
@@ -185,7 +204,7 @@ Object versioning and tagging:
 `delete_object_versions(bucket, objects)` delete up to 1000 entries per request with
 `Content-MD5` and return a `DeleteFailure` for each entry the server refused.
 
-## Presigned URLs
+## Presigned URLs, Presigned POST & Streaming Signatures
 
 ```rust
 let download = client.presign_get("my-bucket", "report.pdf", 3600)
@@ -199,15 +218,30 @@ let custom = client.presign_url("PUT", "my-bucket", "data.json", s3.PresignOptio
     content_type: "application/json"
     headers: .{ "x-amz-meta-owner" => "ada" }
 }) ! panic(E.message)
+
+// Presigned POST policy for direct browser multipart/form-data uploads
+let post = client.presign_post("my-bucket", "uploads/", s3.PresignPostOptions {
+    expires_seconds: 900
+    key_starts_with: true
+    content_type_starts_with: "image/"
+    min_content_length: 1
+    max_content_length: 10 * 1024 * 1024
+}) ! panic(E.message)
+// POST multipart/form-data to post.url with post.fields before the `file` field
 ```
 
-Anyone with the URL can perform that request until it expires (between 1 second and 7 days).
-`s3.Signer` signs requests that are sent some other way.
+Anyone with a presigned URL or POST policy can perform that request until it expires (between
+1 second and 7 days). `s3.Signer` signs custom requests (`sign`, `sign_into`, `presign`,
+`presign_into`, `presign_post`, `sign_post_policy`) and `aws-chunked` streaming uploads
+(`chunk_signer` returning a reusable `s3.ChunkSigner`).
 
 ## Buckets
 
-`create_bucket`, `delete_bucket`, `bucket_exists`, `head_bucket`, `list_buckets` and
-`list_buckets_info`.
+- Lifecycle & discovery: `create_bucket`, `delete_bucket`, `bucket_exists`, `head_bucket`,
+  `list_buckets`, `list_buckets_info`
+- Configuration: `get_bucket_versioning`, `put_bucket_versioning`, `get_bucket_cors`,
+  `put_bucket_cors`, `delete_bucket_cors`, `get_bucket_lifecycle`, `put_bucket_lifecycle`,
+  `delete_bucket_lifecycle`, `get_bucket_tagging`, `put_bucket_tagging`, `delete_bucket_tagging`
 
 ## Errors
 
@@ -236,9 +270,8 @@ and `make docs` regenerates `docs/api.md` and `docs/api-full.md`. Override the c
 
 ## Not supported
 
-ACL and bucket policy calls, server-side encryption headers beyond passing them in
-`PutOptions.headers`, and the `aws-chunked` streaming signature. Credentials come from the
-config, `set_credentials`, or the environment only, not from `~/.aws` files or instance roles.
+ACL and bucket policy calls, and built-in `~/.aws` config/IMDS credential file parsers (use
+`Config.credentials_provider` to plug in custom credential sources).
 
 ## License
 

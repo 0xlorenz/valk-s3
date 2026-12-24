@@ -53,7 +53,7 @@ extend Client {
     /// Returns every key under `prefix`, reading page after page. With a `delimiter`, keys
     /// below it are grouped into `prefixes` instead.
     ///
-    /// Holds all keys in memory; `objects` walks a large bucket one page at a time.
+    /// Holds all keys in memory; `objects` and `each_object` walk a large bucket one page at a time.
     + fn list_all(bucket: String, prefix: String (""), delimiter: String ("")) ListPage !Error {
         let options = ListOptions { prefix: prefix, delimiter: delimiter }
         let all = ListPage {}
@@ -68,6 +68,29 @@ extend Client {
             options.continuation_token = page.next_token
         }
         return all
+    }
+
+    /// Walks every object matching `options` page by page without allocating a combined array,
+    /// calling `visit` for each object. Return `false` from `visit` to stop early.
+    + fn each_object(bucket: String, visit: local fn(ObjectInfo)(bool), options: ?ListOptions (null)) !Error {
+        let o = isset(options) ? ListOptions {
+            prefix: options.prefix
+            delimiter: options.delimiter
+            max_keys: options.max_keys
+            continuation_token: options.continuation_token
+            start_after: options.start_after
+        } : ListOptions {}
+        while true {
+            let page = this.list_objects(bucket, o) !>
+            each page.objects as obj {
+                if !visit(obj) : return
+            }
+            if !page.truncated : break
+            if page.next_token == o.continuation_token {
+                throw .protocol("The server repeated the same continuation token")
+            }
+            o.continuation_token = page.next_token
+        }
     }
 
     /// Returns an iterator over the objects under `prefix`, which reads the next page when it
@@ -142,6 +165,49 @@ extend Client {
             throw .protocol("The server sent a truncated version listing without a key marker")
         }
         return page
+    }
+
+    /// Returns every object version and delete marker under `prefix`, reading page after page.
+    + fn list_all_versions(bucket: String, prefix: String (""), delimiter: String ("")) ListVersionsPage !Error {
+        let options = ListVersionsOptions { prefix: prefix, delimiter: delimiter }
+        let all = ListVersionsPage {}
+        while true {
+            let page = this.list_object_versions(bucket, options) !>
+            all.versions.append_many(page.versions)
+            all.delete_markers.append_many(page.delete_markers)
+            all.prefixes.append_many(page.prefixes)
+            if !page.truncated : break
+            if page.next_key_marker == options.key_marker && page.next_version_id_marker == options.version_id_marker {
+                throw .protocol("The server repeated the same version listing markers")
+            }
+            options.key_marker = page.next_key_marker
+            options.version_id_marker = page.next_version_id_marker
+        }
+        return all
+    }
+
+    /// Walks every object version matching `options` page by page, calling `visit` for each version.
+    /// Return `false` from `visit` to stop early.
+    + fn each_object_version(bucket: String, visit: local fn(ObjectVersion)(bool), options: ?ListVersionsOptions (null)) !Error {
+        let o = isset(options) ? ListVersionsOptions {
+            prefix: options.prefix
+            delimiter: options.delimiter
+            max_keys: options.max_keys
+            key_marker: options.key_marker
+            version_id_marker: options.version_id_marker
+        } : ListVersionsOptions {}
+        while true {
+            let page = this.list_object_versions(bucket, o) !>
+            each page.versions as v {
+                if !visit(v) : return
+            }
+            if !page.truncated : break
+            if page.next_key_marker == o.key_marker && page.next_version_id_marker == o.version_id_marker {
+                throw .protocol("The server repeated the same version listing markers")
+            }
+            o.key_marker = page.next_key_marker
+            o.version_id_marker = page.next_version_id_marker
+        }
     }
 }
 

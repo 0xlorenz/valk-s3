@@ -3,6 +3,7 @@ use valk.io
 use valk.fs
 use valk.time
 use valk.mem
+use valk.crypto
 
 // Result of one ranged download task
 class DownloadPartResult {
@@ -69,6 +70,7 @@ class FileRangeWriter is io.Writer {
     - bucket: String
     - key: String
     - version_id: String ("")
+    - sse_customer_key: String ("")
     - extra_headers: Map[String] (.{})
     /// Metadata of the object (fetched when the reader is opened).
     ~ info: ObjectInfo
@@ -102,6 +104,7 @@ class FileRangeWriter is io.Writer {
                 length: want
                 if_match: this.info.etag.length > 0 ? "\"" + this.info.etag + "\"" : ""
                 version_id: this.version_id
+                sse_customer_key: this.sse_customer_key
                 headers: this.extra_headers
             }
             this.buf.clear()
@@ -234,7 +237,7 @@ extend Client {
 
     fn put_single(bucket: String, key: String, data: String, options: ?PutOptions, guessed_type: String) String !Error {
         let req = Request { method: "PUT", bucket: bucket, key: key, body: data }
-        put_headers(req.headers, options, guessed_type, true)
+        put_headers(req.headers, options, guessed_type, true) !>
         apply_payload_checksums(req.headers, data, options)
         let res = this.call(req) !>
         return unquote(res.headers.get("etag") ! "")
@@ -299,9 +302,11 @@ extend Client {
         let step = chunk_size > 0 ? chunk_size : this.config.download_part_size
         if step < MIN_DOWNLOAD_PART_SIZE : step = MIN_DOWNLOAD_PART_SIZE
         let version_id = ""
+        let ssec = ""
         let extra = Map[String]{}
         if isset(options) {
             version_id = options.version_id
+            ssec = options.sse_customer_key
             each options.headers as v, k : extra.set(k, v)
         }
         return ObjectReader {
@@ -309,6 +314,7 @@ extend Client {
             bucket: bucket
             key: key
             version_id: version_id
+            sse_customer_key: ssec
             extra_headers: extra
             info: head
             length: len
@@ -355,13 +361,14 @@ extend Client {
         let part_size = this.config.download_part_size
         let concurrency = this.config.download_concurrency
         let version_id = isset(options) ? options.version_id : ""
+        let ssec = isset(options) ? options.sse_customer_key : ""
         let extra = isset(options) ? options.headers : Map[String]{}
         let etag_match = "\"" + head.etag + "\""
 
         out.clear()
         out.resize(total_len)
 
-        let tasks = Array[co(DownloadPartResult)]{}
+        let tasks = Deque[co(DownloadPartResult)].new(concurrency)
         let failure: ?Error = null
         let offset: uint = 0
         let index: uint = 0
@@ -369,11 +376,11 @@ extend Client {
             let rem = total_len - offset
             let len = rem < part_size ? rem : part_size
             let writer = BufferRangeWriter { target: out, offset: offset, limit: len }
-            tasks.append(co this.download_range_task(bucket, key, start + offset, len, etag_match, version_id, extra, writer, index))
+            tasks.push_back(co this.download_range_task(bucket, key, start + offset, len, etag_match, version_id, ssec, extra, writer, index))
             index++
             offset += len
             if tasks.length >= concurrency {
-                let task = tasks.pop_first() ! break
+                let task = tasks.pop_front() ! break
                 let r = await task
                 if isset(r.err) {
                     failure = r.err
@@ -397,11 +404,12 @@ extend Client {
         let part_size = this.config.download_part_size
         let concurrency = this.config.download_concurrency
         let version_id = isset(options) ? options.version_id : ""
+        let ssec = isset(options) ? options.sse_customer_key : ""
         let extra = isset(options) ? options.headers : Map[String]{}
         let etag_match = "\"" + head.etag + "\""
 
         let target, tmp_path, fd = create_temp_sibling(path) !>
-        let tasks = Array[co(DownloadPartResult)]{}
+        let tasks = Deque[co(DownloadPartResult)].new(concurrency)
         let failure: ?Error = null
         let offset: uint = 0
         let index: uint = 0
@@ -409,11 +417,11 @@ extend Client {
             let rem = total_len - offset
             let len = rem < part_size ? rem : part_size
             let writer = FileRangeWriter { fd: fd, offset: offset, limit: len }
-            tasks.append(co this.download_range_task(bucket, key, start + offset, len, etag_match, version_id, extra, writer, index))
+            tasks.push_back(co this.download_range_task(bucket, key, start + offset, len, etag_match, version_id, ssec, extra, writer, index))
             index++
             offset += len
             if tasks.length >= concurrency {
-                let task = tasks.pop_first() ! break
+                let task = tasks.pop_front() ! break
                 let r = await task
                 if isset(r.err) {
                     failure = r.err
@@ -442,12 +450,13 @@ extend Client {
         return head
     }
 
-    fn download_range_task(bucket: String, key: String, offset: uint, length: uint, etag_match: String, version_id: String, extra: Map[String], writer: io.Writer, index: uint) DownloadPartResult {
+    fn download_range_task(bucket: String, key: String, offset: uint, length: uint, etag_match: String, version_id: String, sse_customer_key: String, extra: Map[String], writer: io.Writer, index: uint) DownloadPartResult {
         let opts = GetOptions {
             offset: offset
             length: length
             if_match: etag_match
             version_id: version_id
+            sse_customer_key: sse_customer_key
             headers: extra
         }
         let req = build_get_request("GET", bucket, key, opts, true) ! {
@@ -466,8 +475,8 @@ extend Client {
     /// Returns what is known about the object `key` without downloading it; throws `not_found`
     /// when there is no such object.
     ///
-    /// Pass `options` for conditional checks (`if_match`, `if_none_match`, etc.) or a specific
-    /// `version_id`.
+    /// Pass `options` for conditional checks (`if_match`, `if_none_match`, etc.), `checksum_mode`,
+    /// `sse_customer_key`, or a specific `version_id`.
     + fn head_object(bucket: String, key: String, options: ?GetOptions (null)) ObjectInfo !Error {
         check_names(bucket, key) !>
         let req = build_get_request("HEAD", bucket, key, options, false) !>
@@ -555,6 +564,13 @@ extend Client {
             copy_opts = CopyOptions {
                 metadata_directive: MetadataDirective.replace
                 content_type: options.content_type
+                cache_control: options.cache_control
+                content_disposition: options.content_disposition
+                content_encoding: options.content_encoding
+                storage_class: options.storage_class
+                sse: options.sse
+                sse_kms_key_id: options.sse_kms_key_id
+                sse_customer_key: options.sse_customer_key
                 metadata: options.metadata
                 headers: options.headers
                 if_match: options.if_match
@@ -565,7 +581,7 @@ extend Client {
     }
 
     /// Copies an object inside the service with full control over `CopyOptions`, including
-    /// `metadata_directive` (`copy` or `replace`), `source_version_id`, and conditional headers.
+    /// `metadata_directive` (`copy` or `replace`), `source_version_id`, SSE, and conditional headers.
     ///
     /// Automatically falls back to `copy_object_multipart` if the service rejects a >5 GiB
     /// single-request copy with `EntityTooLarge`.
@@ -581,9 +597,15 @@ extend Client {
                 each options.metadata as v, k : req.headers.set("x-amz-meta-" + k.lower(), v)
                 each options.headers as v, k : req.headers.set(k.lower(), v)
                 if options.content_type.length > 0 : req.headers.set("content-type", options.content_type)
+                if options.cache_control.length > 0 : req.headers.set("cache-control", options.cache_control)
+                if options.content_disposition.length > 0 : req.headers.set("content-disposition", options.content_disposition)
+                if options.content_encoding.length > 0 : req.headers.set("content-encoding", options.content_encoding)
             } else {
                 each options.headers as v, k : req.headers.set(k.lower(), v)
             }
+            if options.storage_class.length > 0 : req.headers.set("x-amz-storage-class", options.storage_class)
+            apply_sse_headers(req.headers, options.sse, options.sse_kms_key_id, options.sse_customer_key) !>
+            if options.source_sse_customer_key.bytes > 0 : apply_sse_customer_headers(req.headers, options.source_sse_customer_key, true) !>
             if options.source_if_match.length > 0 : req.headers.set("x-amz-copy-source-if-match", options.source_if_match)
             if options.source_if_none_match.length > 0 : req.headers.set("x-amz-copy-source-if-none-match", options.source_if_none_match)
             if options.source_if_modified_since.length > 0 : req.headers.set("x-amz-copy-source-if-modified-since", options.source_if_modified_since)
@@ -613,31 +635,13 @@ extend Client {
         if version_id.length > 0 : query.set("versionId", version_id)
         let res = this.call(Request { method: "GET", bucket: bucket, key: key, query: query }) !>
         let root = parse_xml(res.body) !>
-        let tags = Map[String]{}
-        let tagset = root.child("TagSet")
-        if isset(tagset) {
-            each tagset.all("Tag") as tag {
-                let k = tag.text_of("Key")
-                if k.length > 0 : tags.set(k, tag.text_of("Value"))
-            }
-        }
-        return tags
+        return parse_tagset(root)
     }
 
     /// Replaces the tags on the object `key` (or a specific `version_id`).
     + fn put_object_tagging(bucket: String, key: String, tags: Map[String], version_id: String ("")) !Error {
         check_names(bucket, key) !>
-        let body = ByteBuffer.new(tags.length * 64 + 64)
-        body.write("<Tagging><TagSet>")
-        each tags as v, k {
-            body.write("<Tag><Key>")
-            xml_escape(body, k)
-            body.write("</Key><Value>")
-            xml_escape(body, v)
-            body.write("</Value></Tag>")
-        }
-        body.write("</TagSet></Tagging>")
-        let text = body.into_string()
+        let text = build_tagging_xml(tags)
         let query = Map[String]{ "tagging" => "" }
         if version_id.length > 0 : query.set("versionId", version_id)
         let req = Request { method: "PUT", bucket: bucket, key: key, query: query, body: text }
@@ -694,6 +698,7 @@ extend Client {
         if opts.expires_seconds == 0 || opts.expires_seconds > 604800 {
             throw .invalid("expires_seconds must be between 1 and 604800 (7 days)")
         }
+        this.ensure_credentials() !>
         let host, path = this.location(bucket, key)
         let base = this.scheme + "://" + host + path
 
@@ -718,7 +723,19 @@ extend Client {
         return base + "?" + this.signer.presign(method, host, path, q, opts.expires_seconds, time.unix_ms() / 1000, h)
     }
 
+    /// Generates a presigned POST policy and form fields (`PresignedPost`) for direct browser
+    /// `multipart/form-data` uploads to `bucket` under `key`.
+    + fn presign_post(bucket: String, key: String, options: ?PresignPostOptions (null)) PresignedPost !Error {
+        this.ensure_credentials() !>
+        let opts = options ?? PresignPostOptions {}
+        let post = this.signer.presign_post(bucket, key, opts.expires_seconds, time.unix_ms() / 1000, opts) !>
+        let host, path = this.location(bucket, "")
+        post.url = path == "/" ? (this.scheme + "://" + host) : (this.scheme + "://" + host + path)
+        return post
+    }
+
     fn presign(method: String, bucket: String, key: String, expires_seconds: uint) String {
+        this.ensure_credentials() _
         let host, path = this.location(bucket, key)
         let base = this.scheme + "://" + host + path
         if this.config.access_key.bytes == 0 : return base
@@ -828,12 +845,53 @@ fn copy_source_header(from_bucket: String, from_key: String, version_id: String)
     return base
 }
 
-fn put_headers(headers: Map[String], options: ?PutOptions, guessed_type: String, include_conditionals: bool) {
+fn validate_sse_customer_key(key: String) !Error {
+    if key.bytes != 32 : throw .invalid("SSE-C customer key must be exactly 32 bytes (AES-256)")
+}
+
+fn apply_sse_customer_headers(headers: Map[String], key: String, is_copy_source: bool) !Error {
+    validate_sse_customer_key(key) !>
+    let b64_key = crypto.base64_encode(key)
+    let b64_md5 = md5_base64(key)
+    if is_copy_source {
+        headers.set("x-amz-copy-source-server-side-encryption-customer-algorithm", "AES256")
+        headers.set("x-amz-copy-source-server-side-encryption-customer-key", b64_key)
+        headers.set("x-amz-copy-source-server-side-encryption-customer-key-md5", b64_md5)
+    } else {
+        headers.set("x-amz-server-side-encryption-customer-algorithm", "AES256")
+        headers.set("x-amz-server-side-encryption-customer-key", b64_key)
+        headers.set("x-amz-server-side-encryption-customer-key-md5", b64_md5)
+    }
+}
+
+fn apply_sse_headers(headers: Map[String], sse: ServerSideEncryption, kms_key_id: String, customer_key: String) !Error {
+    if customer_key.bytes > 0 {
+        if sse != ServerSideEncryption.none || kms_key_id.length > 0 {
+            throw .invalid("Cannot combine sse_customer_key with sse or sse_kms_key_id")
+        }
+        apply_sse_customer_headers(headers, customer_key, false) !>
+        return
+    }
+    if sse == ServerSideEncryption.aes256 {
+        headers.set("x-amz-server-side-encryption", "AES256")
+    } else if sse == ServerSideEncryption.kms || kms_key_id.length > 0 {
+        headers.set("x-amz-server-side-encryption", "aws:kms")
+        if kms_key_id.length > 0 : headers.set("x-amz-server-side-encryption-aws-kms-key-id", kms_key_id)
+    }
+}
+
+fn put_headers(headers: Map[String], options: ?PutOptions, guessed_type: String, include_conditionals: bool) !Error {
     if guessed_type.length > 0 : headers.set("content-type", guessed_type)
     if isset(options) {
         each options.metadata as v, k : headers.set("x-amz-meta-" + k.lower(), v)
         each options.headers as v, k : headers.set(k.lower(), v)
         if options.content_type.length > 0 : headers.set("content-type", options.content_type)
+        if options.cache_control.length > 0 : headers.set("cache-control", options.cache_control)
+        if options.content_disposition.length > 0 : headers.set("content-disposition", options.content_disposition)
+        if options.content_encoding.length > 0 : headers.set("content-encoding", options.content_encoding)
+        if options.storage_class.length > 0 : headers.set("x-amz-storage-class", options.storage_class)
+        apply_sse_headers(headers, options.sse, options.sse_kms_key_id, options.sse_customer_key) !>
+        if options.tagging.length > 0 : headers.set("x-amz-tagging", canonical_query(options.tagging))
         if include_conditionals {
             if options.if_match.length > 0 : headers.set("if-match", options.if_match)
             if options.if_none_match.length > 0 : headers.set("if-none-match", options.if_none_match)
@@ -847,6 +905,7 @@ fn apply_payload_checksums(headers: Map[String], data: local &[u8], options: ?Pu
     match options.checksum {
         .crc32 => headers.set("x-amz-checksum-crc32", crc32_base64(data))
         .crc32c => headers.set("x-amz-checksum-crc32c", crc32c_base64(data))
+        .sha1 => headers.set("x-amz-checksum-sha1", sha1_base64(data))
         .sha256 => headers.set("x-amz-checksum-sha256", sha256_base64(data))
         .none => {}
     }
@@ -856,6 +915,7 @@ fn checksum_algorithm_name(alg: ChecksumAlgorithm) String {
     return match alg : String {
         .crc32 => "CRC32"
         .crc32c => "CRC32C"
+        .sha1 => "SHA1"
         .sha256 => "SHA256"
         .none => ""
     }
@@ -874,6 +934,8 @@ fn build_get_request(method: String, bucket: String, key: String, options: ?GetO
         if options.if_none_match.length > 0 : req.headers.set("if-none-match", options.if_none_match)
         if options.if_modified_since.length > 0 : req.headers.set("if-modified-since", options.if_modified_since)
         if options.if_unmodified_since.length > 0 : req.headers.set("if-unmodified-since", options.if_unmodified_since)
+        if options.checksum_mode : req.headers.set("x-amz-checksum-mode", "ENABLED")
+        if options.sse_customer_key.bytes > 0 : apply_sse_customer_headers(req.headers, options.sse_customer_key, false) !>
         if options.version_id.length > 0 : req.query = Map[String]{ "versionId" => options.version_id }
         if include_range : range_header(req.headers, options) !>
     }
@@ -888,6 +950,8 @@ fn head_options_from(options: ?GetOptions) ?GetOptions {
         if_modified_since: options.if_modified_since
         if_unmodified_since: options.if_unmodified_since
         version_id: options.version_id
+        checksum_mode: options.checksum_mode
+        sse_customer_key: options.sse_customer_key
         headers: options.headers
     }
 }
@@ -984,6 +1048,18 @@ fn info_from_headers(key: String, headers: http.Headers) ObjectInfo {
             info.content_disposition = value
         } else if n == "content-encoding" {
             info.content_encoding = value
+        } else if n == "x-amz-server-side-encryption" {
+            info.sse = value
+        } else if n == "x-amz-server-side-encryption-aws-kms-key-id" {
+            info.sse_kms_key_id = value
+        } else if n == "x-amz-checksum-crc32" {
+            info.checksum_crc32 = value
+        } else if n == "x-amz-checksum-crc32c" {
+            info.checksum_crc32c = value
+        } else if n == "x-amz-checksum-sha1" {
+            info.checksum_sha1 = value
+        } else if n == "x-amz-checksum-sha256" {
+            info.checksum_sha256 = value
         } else if n.starts_with("x-amz-meta-") {
             info.metadata.set(n.range(11, n.length - 11), value)
         }

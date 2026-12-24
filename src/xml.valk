@@ -193,23 +193,31 @@ fn write_utf8(out: ByteBuffer, cp: uint) !Error {
 }
 
 fn xml_escape(out: ByteBuffer, text: String) {
-    each text as ch {
-        if ch == '&' {
-            out.write("&amp;")
-        } else if ch == '<' {
-            out.write("&lt;")
-        } else if ch == '>' {
-            out.write("&gt;")
-        } else if ch == '"' {
-            out.write("&quot;")
-        } else if ch == '\'' {
-            out.write("&apos;")
-        } else if ch == '\r' {
-            out.write("&#13;")
-        } else {
-            out.write_byte(ch)
+    let start: uint = 0
+    let len = text.length
+    let i: uint = 0
+    while i < len {
+        let ch = text[i]
+        if ch == '&' || ch == '<' || ch == '>' || ch == '"' || ch == '\'' || ch == '\r' {
+            if i > start : out.write(text.view(start, i - start))
+            if ch == '&' {
+                out.write("&amp;")
+            } else if ch == '<' {
+                out.write("&lt;")
+            } else if ch == '>' {
+                out.write("&gt;")
+            } else if ch == '"' {
+                out.write("&quot;")
+            } else if ch == '\'' {
+                out.write("&apos;")
+            } else {
+                out.write("&#13;")
+            }
+            start = i + 1
         }
+        i++
     }
+    if start < len : out.write(text.view(start, len - start))
 }
 
 fn starts_at(text: String, pos: uint, part: String) bool {

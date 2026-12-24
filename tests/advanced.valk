@@ -419,3 +419,91 @@ test "Advanced: credential rotation, presign_url with headers/query, head_bucket
     assert(del_res.status == 204 || del_res.status == 200)
     assert(!(c.object_exists(bucket, "signed-ct.json") !!))
 }
+
+fn build_multipart_form(boundary: String, fields: Map[String], file_name: String, file_content_type: String, file_data: String) String {
+    let body = ByteBuffer.new(512 + file_data.length)
+    each fields as v, k {
+        body.write("--" + boundary + "\r\n")
+        body.write("Content-Disposition: form-data; name=\"" + k + "\"\r\n\r\n")
+        body.write(v + "\r\n")
+    }
+    body.write("--" + boundary + "\r\n")
+    body.write("Content-Disposition: form-data; name=\"file\"; filename=\"" + file_name + "\"\r\n")
+    if file_content_type.length > 0 : body.write("Content-Type: " + file_content_type + "\r\n")
+    body.write("\r\n")
+    body.write(file_data + "\r\n")
+    body.write("--" + boundary + "--\r\n")
+    return body.into_string()
+}
+
+test "Advanced: presign_post browser upload, each_object, lifecycle, bucket tagging, and typed PutOptions" {
+    let c = client()
+    defer c.close()
+    let bucket = fresh_bucket(c, "adv-post-v25")
+
+    // 1. Live Presigned POST multipart/form-data upload to MinIO
+    let post = c.presign_post(bucket, "uploads/browser.txt", s3.PresignPostOptions {
+        expires_seconds: 600
+        content_type: "text/plain"
+        min_content_length: 1
+        max_content_length: 1024
+        metadata: .{ "source" => "browser" }
+    }) !!
+    let boundary = "----valkS3PostBoundary123"
+    let form = build_multipart_form(boundary, post.fields, "browser.txt", "text/plain", "hello from browser POST")
+    let post_headers = http.Headers.new()
+    post_headers.set("Content-Type", "multipart/form-data; boundary=" + boundary)
+    let post_res = http.request("POST", post.url, http.Options { body: form, headers: post_headers }) !!
+    assert(post_res.status == 204 || post_res.status == 200)
+    assert((c.get_object(bucket, "uploads/browser.txt") !!) == "hello from browser POST")
+    let post_head = c.head_object(bucket, "uploads/browser.txt") !!
+    assert(post_head.content_type == "text/plain")
+    assert((post_head.metadata.get("source") ! "") == "browser")
+
+    // Oversized payload violates content-length-range policy
+    let too_big = build_multipart_form(boundary, post.fields, "big.txt", "text/plain", "x".repeat(2048))
+    let bad_res = http.request("POST", post.url, http.Options { body: too_big, headers: post_headers }) !!
+    assert(bad_res.status == 400 || bad_res.status == 403)
+
+    // 2. Typed PutOptions (cache_control, content_disposition, tagging, sha1 checksum)
+    c.put_object(bucket, "typed.txt", "typed body", s3.PutOptions {
+        content_type: "text/plain"
+        cache_control: "no-cache"
+        content_disposition: "inline"
+        tagging: .{ "k1" => "v1", "k2" => "v2" }
+        checksum: s3.ChecksumAlgorithm.sha1
+    }) !!
+    let th = c.head_object(bucket, "typed.txt", s3.GetOptions { checksum_mode: true }) !!
+    assert(th.cache_control == "no-cache")
+    assert(th.content_disposition == "inline")
+    let obj_tags = c.get_object_tagging(bucket, "typed.txt") !!
+    assert((obj_tags.get("k1") ! "") == "v1" && (obj_tags.get("k2") ! "") == "v2")
+
+    // 3. each_object streaming callback
+    let visited = Array[String]{}
+    c.each_object(bucket, fn(obj: s3.ObjectInfo) bool {
+        visited.append(obj.key)
+        return true
+    }) !!
+    assert(visited.length == 2)
+    assert(visited.contains("uploads/browser.txt") && visited.contains("typed.txt"))
+
+    // 4. Bucket lifecycle & bucket tagging round-trip on MinIO
+    c.put_bucket_lifecycle(bucket, Array[s3.LifecycleRule]{
+        s3.LifecycleRule {
+            id: "clean-tmp"
+            prefix: "tmp/"
+            enabled: true
+            expiration_days: 7
+        }
+    }) !!
+    let lc = c.get_bucket_lifecycle(bucket) !!
+    assert(lc.length == 1)
+    assert((lc.get(0) !!).id == "clean-tmp" && (lc.get(0) !!).expiration_days == 7)
+    c.delete_bucket_lifecycle(bucket) !!
+
+    c.put_bucket_tagging(bucket, Map[String]{ "env" => "test", "app" => "valk-s3" }) !!
+    let btags = c.get_bucket_tagging(bucket) !!
+    assert((btags.get("env") ! "") == "test" && (btags.get("app") ! "") == "valk-s3")
+    c.delete_bucket_tagging(bucket) !!
+}

@@ -210,4 +210,55 @@ synctest "Unit: Config.from_env reads AWS_CA_BUNDLE and AWS_S3_USE_PATH_STYLE" {
     let cfg3 = s3.Config.from_env()
     core.unsetenv("AWS_S3_USE_PATH_STYLE") _
     assert(!cfg3.path_style)
+
+    // Empty AWS_REGION falls back to AWS_DEFAULT_REGION; empty AWS_ENDPOINT_URL_S3 falls back to AWS_ENDPOINT_URL
+    core.setenv("AWS_REGION", "") _
+    core.setenv("AWS_DEFAULT_REGION", "ap-southeast-1") _
+    core.setenv("AWS_ENDPOINT_URL_S3", "") _
+    core.setenv("AWS_ENDPOINT_URL", "https://fallback.example.com") _
+    let cfg4 = s3.Config.from_env()
+    core.unsetenv("AWS_REGION") _
+    core.unsetenv("AWS_DEFAULT_REGION") _
+    core.unsetenv("AWS_ENDPOINT_URL_S3") _
+    core.unsetenv("AWS_ENDPOINT_URL") _
+    assert(cfg4.region == "ap-southeast-1")
+    assert(cfg4.endpoint == "https://fallback.example.com")
+}
+
+test "Unit: presign_post, SSE-C, CORS, and Lifecycle validation" {
+    let c = s3.Client.new(s3.Config { endpoint: "http://127.0.0.1:9000", path_style: true, access_key: "a", secret_key: "b" }) !!
+    let unsigned = s3.Client.new(s3.Config { endpoint: "http://127.0.0.1:9000", path_style: true }) !!
+    let caught: uint = 0
+
+    // presign_post validations
+    c.presign_post("bad/bucket", "k") ! if E is .invalid : caught++
+    c.presign_post("b", "") ! if E is .invalid : caught++
+    c.presign_post("b", "k", s3.PresignPostOptions { expires_seconds: 0 }) ! if E is .invalid : caught++
+    c.presign_post("b", "k", s3.PresignPostOptions { expires_seconds: 604801 }) ! if E is .invalid : caught++
+    c.presign_post("b", "k", s3.PresignPostOptions { min_content_length: 10, max_content_length: 0 }) ! if E is .invalid : caught++
+    c.presign_post("b", "k", s3.PresignPostOptions { min_content_length: 20, max_content_length: 10 }) ! if E is .invalid : caught++
+    c.presign_post("b", "k", s3.PresignPostOptions { conditions: .{ s3.PostCondition.content_length_range(50, 10) } }) ! if E is .invalid : caught++
+    unsigned.presign_post("b", "k") ! if E is .invalid : caught++
+
+    // SSE-C validations
+    c.put_object("b", "k", "data", s3.PutOptions { sse_customer_key: "too-short" }) ! if E is .invalid : caught++
+    c.put_object("b", "k", "data", s3.PutOptions { sse: s3.ServerSideEncryption.aes256, sse_customer_key: "01234567890123456789012345678901" }) ! if E is .invalid : caught++
+    c.get_object("b", "k", s3.GetOptions { sse_customer_key: "bad-len" }) ! if E is .invalid : caught++
+
+    // Bucket CORS & Lifecycle validations
+    c.put_bucket_cors("b", Array[s3.CorsRule]{}) ! if E is .invalid : caught++
+    c.put_bucket_cors("b", Array[s3.CorsRule]{ s3.CorsRule { allowed_methods: .{ "GET" } } }) ! if E is .invalid : caught++
+    c.put_bucket_cors("b", Array[s3.CorsRule]{ s3.CorsRule { allowed_origins: .{ "*" } } }) ! if E is .invalid : caught++
+    c.put_bucket_lifecycle("b", Array[s3.LifecycleRule]{}) ! if E is .invalid : caught++
+    assert(caught == 15)
+
+    // Virtual-hosted vs path-style presign_post URLs
+    let path_post = c.presign_post("my-bucket", "file.txt") !!
+    assert(path_post.url == "http://127.0.0.1:9000/my-bucket")
+    let vh = s3.Client.new(s3.Config { region: "eu-west-1", access_key: "a", secret_key: "b" }) !!
+    let vh_post = vh.presign_post("my-bucket", "file.txt") !!
+    assert(vh_post.url == "https://my-bucket.s3.eu-west-1.amazonaws.com")
+    // key_starts_with allows empty prefix
+    let any_key_post = c.presign_post("my-bucket", "", s3.PresignPostOptions { key_starts_with: true }) !!
+    assert(!any_key_post.fields.has("key"))
 }

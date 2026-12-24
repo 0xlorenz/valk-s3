@@ -31,7 +31,7 @@ class PartResult {
     - concurrency: uint
     - upload_id: String ("")
     - buf: ByteBuffer (.new(0))
-    - tasks: Array[co(PartResult)] (.{})
+    - tasks: Deque[co(PartResult)] (.new())
     - parts: Array[CompletedPart] (.{})
     - part_number: uint (0)
     - finished: bool (false)
@@ -179,9 +179,9 @@ class PartResult {
         }
         let part_data = this.buf.into_string()
         this.buf = ByteBuffer.new(0)
-        this.tasks.append(co this.client.upload_part_task(this.bucket, this.key, this.upload_id, this.part_number, part_data, this.options))
+        this.tasks.push_back(co this.client.upload_part_task(this.bucket, this.key, this.upload_id, this.part_number, part_data, this.options))
         if this.tasks.length >= this.concurrency {
-            let task = this.tasks.pop_first() ! return
+            let task = this.tasks.pop_front() ! return
             let result = await task
             if isset(result.err) : throw_part(result)
             let p = result.part
@@ -206,6 +206,7 @@ extend Client {
     /// clean up any uploaded parts on early error.
     + fn open_writer(bucket: String, key: String, options: ?PutOptions (null)) MultipartWriter !Error {
         check_names(bucket, key) !>
+        if isset(options) && options.sse_customer_key.bytes > 0 : validate_sse_customer_key(options.sse_customer_key) !>
         let concurrency = this.config.upload_concurrency > 0 ? this.config.upload_concurrency : 1
         return MultipartWriter {
             client: this
@@ -228,7 +229,7 @@ extend Client {
 
     fn create_multipart_upload_internal(bucket: String, key: String, options: ?PutOptions, guessed_type: String) String !Error {
         let req = Request { method: "POST", bucket: bucket, key: key, query: Map[String]{ "uploads" => "" } }
-        put_headers(req.headers, options, guessed_type, false)
+        put_headers(req.headers, options, guessed_type, false) !>
         if isset(options) && options.checksum != ChecksumAlgorithm.none {
             req.headers.set("x-amz-checksum-algorithm", checksum_algorithm_name(options.checksum))
         }
@@ -268,6 +269,8 @@ extend Client {
             if options.source_if_none_match.length > 0 : req.headers.set("x-amz-copy-source-if-none-match", options.source_if_none_match)
             if options.source_if_modified_since.length > 0 : req.headers.set("x-amz-copy-source-if-modified-since", options.source_if_modified_since)
             if options.source_if_unmodified_since.length > 0 : req.headers.set("x-amz-copy-source-if-unmodified-since", options.source_if_unmodified_since)
+            if options.sse_customer_key.bytes > 0 : apply_sse_customer_headers(req.headers, options.sse_customer_key, false) !>
+            if options.source_sse_customer_key.bytes > 0 : apply_sse_customer_headers(req.headers, options.source_sse_customer_key, true) !>
         }
         let res = this.call(req) !>
         let root = parse_xml(res.body) !>
@@ -316,6 +319,11 @@ extend Client {
                 body.write("<ChecksumCRC32C>")
                 xml_escape(body, p.checksum_crc32c)
                 body.write("</ChecksumCRC32C>")
+            }
+            if p.checksum_sha1.length > 0 {
+                body.write("<ChecksumSHA1>")
+                xml_escape(body, p.checksum_sha1)
+                body.write("</ChecksumSHA1>")
             }
             if p.checksum_sha256.length > 0 {
                 body.write("<ChecksumSHA256>")
@@ -412,7 +420,8 @@ extend Client {
         check_names(from_bucket, from_key) !>
         check_names(bucket, key) !>
         let src_ver = isset(options) ? options.source_version_id : ""
-        let head = this.head_object(from_bucket, from_key, GetOptions { version_id: src_ver }) !>
+        let src_ssec = isset(options) ? options.source_sse_customer_key : ""
+        let head = this.head_object(from_bucket, from_key, GetOptions { version_id: src_ver, sse_customer_key: src_ssec }) !>
         if head.size == 0 {
             return this.copy_object_with(from_bucket, from_key, bucket, key, options) !>
         }
@@ -422,23 +431,37 @@ extend Client {
         let put_opts = PutOptions {}
         if isset(options) && options.metadata_directive == MetadataDirective.replace {
             put_opts.content_type = options.content_type
+            put_opts.cache_control = options.cache_control
+            put_opts.content_disposition = options.content_disposition
+            put_opts.content_encoding = options.content_encoding
             put_opts.metadata = options.metadata
             put_opts.headers = options.headers
             put_opts.if_match = options.if_match
             put_opts.if_none_match = options.if_none_match
+            put_opts.storage_class = options.storage_class
+            put_opts.sse = options.sse
+            put_opts.sse_kms_key_id = options.sse_kms_key_id
+            put_opts.sse_customer_key = options.sse_customer_key
         } else {
             put_opts.content_type = head.content_type
+            put_opts.cache_control = head.cache_control
+            put_opts.content_disposition = head.content_disposition
+            put_opts.content_encoding = head.content_encoding
             put_opts.metadata = head.metadata
             if isset(options) {
                 put_opts.headers = options.headers
                 put_opts.if_match = options.if_match
                 put_opts.if_none_match = options.if_none_match
+                put_opts.storage_class = options.storage_class
+                put_opts.sse = options.sse
+                put_opts.sse_kms_key_id = options.sse_kms_key_id
+                put_opts.sse_customer_key = options.sse_customer_key
             }
         }
 
         let upload_id = this.create_multipart_upload_internal(bucket, key, put_opts, "") !>
         let concurrency = this.config.upload_concurrency > 0 ? this.config.upload_concurrency : 1
-        let tasks = Array[co(PartResult)]{}
+        let tasks = Deque[co(PartResult)].new(concurrency)
         let parts = Array[CompletedPart]{}
         let failure: ?PartResult = null
         let offset: uint = 0
@@ -461,11 +484,13 @@ extend Client {
                 source_if_none_match: isset(options) ? options.source_if_none_match : ""
                 source_if_modified_since: isset(options) ? options.source_if_modified_since : ""
                 source_if_unmodified_since: isset(options) ? options.source_if_unmodified_since : ""
+                sse_customer_key: put_opts.sse_customer_key
+                source_sse_customer_key: src_ssec
             }
-            tasks.append(co this.copy_part_task(from_bucket, from_key, bucket, key, upload_id, number, part_opts))
+            tasks.push_back(co this.copy_part_task(from_bucket, from_key, bucket, key, upload_id, number, part_opts))
             offset += len
             if tasks.length >= concurrency {
-                let task = tasks.pop_first() ! break
+                let task = tasks.pop_front() ! break
                 let result = await task
                 if isset(result.err) {
                     failure = result
@@ -505,7 +530,7 @@ extend Client {
 
     fn send_string_parts(bucket: String, key: String, upload_id: String, data: String, part_size: uint, options: ?PutOptions) String !Error {
         let concurrency = this.config.upload_concurrency > 0 ? this.config.upload_concurrency : 1
-        let tasks = Array[co(PartResult)]{}
+        let tasks = Deque[co(PartResult)].new(concurrency)
         let parts = Array[CompletedPart]{}
         let failure: ?PartResult = null
         let offset: uint = 0
@@ -519,10 +544,10 @@ extend Client {
                 break
             }
             let slice = data.range(offset, len)
-            tasks.append(co this.upload_part_task(bucket, key, upload_id, number, slice, options))
+            tasks.push_back(co this.upload_part_task(bucket, key, upload_id, number, slice, options))
             offset += len
             if tasks.length >= concurrency {
-                let task = tasks.pop_first() ! break
+                let task = tasks.pop_front() ! break
                 let result = await task
                 if isset(result.err) {
                     failure = result
@@ -556,7 +581,7 @@ extend Client {
 
     fn send_bytes_parts(bucket: String, key: String, upload_id: String, data: local &[u8], part_size: uint, options: ?PutOptions) String !Error {
         let concurrency = this.config.upload_concurrency > 0 ? this.config.upload_concurrency : 1
-        let tasks = Array[co(PartResult)]{}
+        let tasks = Deque[co(PartResult)].new(concurrency)
         let parts = Array[CompletedPart]{}
         let failure: ?PartResult = null
         let offset: uint = 0
@@ -570,10 +595,10 @@ extend Client {
                 break
             }
             let chunk = data.view(offset, len).to_string()
-            tasks.append(co this.upload_part_task(bucket, key, upload_id, number, chunk, options))
+            tasks.push_back(co this.upload_part_task(bucket, key, upload_id, number, chunk, options))
             offset += len
             if tasks.length >= concurrency {
-                let task = tasks.pop_first() ! break
+                let task = tasks.pop_front() ! break
                 let result = await task
                 if isset(result.err) {
                     failure = result
@@ -607,7 +632,7 @@ extend Client {
 
     fn send_parts(bucket: String, key: String, upload_id: String, reader: io.Reader, part_size: uint, options: ?PutOptions) String !Error {
         let concurrency = this.config.upload_concurrency > 0 ? this.config.upload_concurrency : 1
-        let tasks = Array[co(PartResult)]{}
+        let tasks = Deque[co(PartResult)].new(concurrency)
         let parts = Array[CompletedPart]{}
         let failure: ?PartResult = null
         let read_failed = false
@@ -623,9 +648,9 @@ extend Client {
                 failure = PartResult { number: number, err: .invalid("More than 10000 parts; raise Config.part_size") }
                 break
             }
-            tasks.append(co this.upload_part_task(bucket, key, upload_id, number, data, options))
+            tasks.push_back(co this.upload_part_task(bucket, key, upload_id, number, data, options))
             if tasks.length >= concurrency {
-                let task = tasks.pop_first() ! break
+                let task = tasks.pop_front() ! break
                 let result = await task
                 if isset(result.err) {
                     failure = result
@@ -656,8 +681,10 @@ extend Client {
         let req = Request { method: "PUT", bucket: bucket, key: key, query: query, body: data }
         let crc32 = ""
         let crc32c = ""
+        let sha1 = ""
         let sha256 = ""
         if isset(options) {
+            if options.sse_customer_key.bytes > 0 : apply_sse_customer_headers(req.headers, options.sse_customer_key, false) !>
             if options.content_md5 : req.headers.set("content-md5", md5_base64(data))
             match options.checksum {
                 .crc32 => {
@@ -667,6 +694,10 @@ extend Client {
                 .crc32c => {
                     crc32c = crc32c_base64(data)
                     req.headers.set("x-amz-checksum-crc32c", crc32c)
+                }
+                .sha1 => {
+                    sha1 = sha1_base64(data)
+                    req.headers.set("x-amz-checksum-sha1", sha1)
                 }
                 .sha256 => {
                     sha256 = sha256_base64(data)
@@ -681,6 +712,7 @@ extend Client {
             etag: unquote(res.headers.get("etag") ! "")
             checksum_crc32: crc32
             checksum_crc32c: crc32c
+            checksum_sha1: sha1
             checksum_sha256: sha256
         }
     }

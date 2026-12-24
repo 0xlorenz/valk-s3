@@ -142,4 +142,119 @@ test "Signing: botocore presigned PUT with a session token" {
 test "Signing: sha256_hex" {
     assert(s3.sha256_hex("") == s3.EMPTY_SHA256)
     assert(s3.sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    let buf: [u8 x 64] = @undefined
+    let n = s3.sha256_hex_in("abc", &buf) !!
+    assert(n == 64)
+    assert((&buf[0 .. 64]).to_string() == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    let small: [u8 x 32] = @undefined
+    let too_small = false
+    s3.sha256_hex_in("abc", &small) ! if E is .invalid : too_small = true
+    assert(too_small)
+}
+
+test "Signing: amz_date_in, canonical_query_into, sign_into, presign_into" {
+    let dbuf: [u8 x 16] = @undefined
+    assert((s3.amz_date_in(SUITE_TIME, &dbuf) !!) == 16)
+    assert((&dbuf[0 .. 16]).to_string() == "20150830T123600Z")
+    let short_dbuf: [u8 x 8] = @undefined
+    let short_err = false
+    s3.amz_date_in(SUITE_TIME, &short_dbuf) ! if E is .invalid : short_err = true
+    assert(short_err)
+
+    let q = Map[String]{ "b" => "2 3", "a" => "1" }
+    let qbuf = ByteBuffer.new(64)
+    let qn = s3.canonical_query_into(q, qbuf) !!
+    assert(qn == qbuf.length && qbuf.to_string() == "a=1&b=2%203")
+    let qacc = SliceAccumulator {}
+    assert((s3.canonical_query_into(q, qacc) !!) == qn)
+    assert(qacc.buf.to_string() == "a=1&b=2%203")
+
+    // sign_into matches sign (ByteBuffer + generic io.Writer)
+    let expected_auth = suite_signer().sign("GET", "/", null, suite_headers(), s3.EMPTY_SHA256, SUITE_TIME)
+    let abuf = ByteBuffer.new(256)
+    let an = suite_signer().sign_into("GET", "/", null, suite_headers(), s3.EMPTY_SHA256, SUITE_TIME, abuf) !!
+    assert(an == expected_auth.length && abuf.to_string() == expected_auth)
+    let aacc = SliceAccumulator {}
+    assert((suite_signer().sign_into("GET", "/", null, suite_headers(), s3.EMPTY_SHA256, SUITE_TIME, aacc) !!) == expected_auth.length)
+    assert(aacc.buf.to_string() == expected_auth)
+
+    // presign_into matches presign (ByteBuffer + generic io.Writer)
+    let expected_ps = s3_doc_signer().presign("GET", "examplebucket.s3.amazonaws.com", "/test.txt", null, 86400, DOC_TIME)
+    let pbuf = ByteBuffer.new(256)
+    let pn = s3_doc_signer().presign_into("GET", "examplebucket.s3.amazonaws.com", "/test.txt", null, 86400, DOC_TIME, pbuf) !!
+    assert(pn == expected_ps.length && pbuf.to_string() == expected_ps)
+    let pacc = SliceAccumulator {}
+    assert((s3_doc_signer().presign_into("GET", "examplebucket.s3.amazonaws.com", "/test.txt", null, 86400, DOC_TIME, pacc) !!) == expected_ps.length)
+    assert(pacc.buf.to_string() == expected_ps)
+}
+
+test "Signing: S3 documentation chunked streaming SigV4 (STREAMING-AWS4-HMAC-SHA256-PAYLOAD)" {
+    let decoded_len: uint = 66560
+    let chunk_size: uint = 65536
+    let encoded_len = s3.ChunkSigner.encoded_size(decoded_len, chunk_size)
+    assert(encoded_len == 66824)
+
+    let headers = Map[String]{
+        "Host" => "s3.amazonaws.com"
+        "x-amz-storage-class" => "REDUCED_REDUNDANCY"
+        "Content-Length" => encoded_len.to_string()
+    }
+    let cs = s3_doc_signer().chunk_signer("PUT", "/examplebucket/chunkObject.txt", null, headers, decoded_len, DOC_TIME)
+    assert((headers.get("x-amz-content-sha256") ! "") == s3.STREAMING_PAYLOAD)
+    assert((headers.get("content-encoding") ! "") == "aws-chunked")
+    assert((headers.get("x-amz-decoded-content-length") ! "") == "66560")
+    assert(cs.seed_signature == "4f232c4386841ef735655705268965c44a0e4690baa4adea153f7db9fa80a0a9")
+    assert(cs.authorization.ends_with("Signature=4f232c4386841ef735655705268965c44a0e4690baa4adea153f7db9fa80a0a9"))
+
+    let wire = ByteBuffer.new(encoded_len)
+    let c1 = "a".repeat(65536)
+    let c2 = "a".repeat(1024)
+    let n1 = cs.write_chunk_into(c1, wire) !!
+    assert(cs.current_signature == "ad80c730a21e5b8d04586a2213dd63b9a0e99e0e2307b0ade35a65485a288648")
+    let n2 = cs.write_chunk_into(c2, wire) !!
+    assert(cs.current_signature == "0055627c9e194cb4542bae2aa5492e3c1575bbb81b612b7d234b86a503ef5497")
+    let n3 = cs.finish_into(wire) !!
+    assert(cs.current_signature == "b6c6ea8a5354eaf15b3cb7646744f4275b71ea724fed81ceb9323e279d449df9")
+    assert(n1 + n2 + n3 == encoded_len)
+    assert(wire.length == encoded_len)
+    let wire_str = wire.to_string()
+    assert(wire_str.starts_with("10000;chunk-signature=ad80c730a21e5b8d04586a2213dd63b9a0e99e0e2307b0ade35a65485a288648\r\n"))
+    assert(wire_str.ends_with("0;chunk-signature=b6c6ea8a5354eaf15b3cb7646744f4275b71ea724fed81ceb9323e279d449df9\r\n\r\n"))
+
+    // Resetting ChunkSigner reproduces identical chunk signatures
+    cs.reset(s3.amz_date(DOC_TIME), cs.seed_signature)
+    assert(cs.sign_chunk(c1) == "ad80c730a21e5b8d04586a2213dd63b9a0e99e0e2307b0ade35a65485a288648")
+}
+
+test "Signing: Presigned POST policy SigV4 test vector and JSON escaping" {
+    // 2015-12-29T00:00:00Z = 1451347200
+    let post_time: uint = 1451347200
+    let post = s3_doc_signer().presign_post("sigv4examplebucket", "user/user1/test.txt", 86400, post_time) !!
+    assert(post.policy == "{\"expiration\":\"2015-12-30T00:00:00Z\",\"conditions\":[{\"bucket\":\"sigv4examplebucket\"},{\"key\":\"user/user1/test.txt\"},{\"x-amz-algorithm\":\"AWS4-HMAC-SHA256\"},{\"x-amz-credential\":\"AKIAIOSFODNN7EXAMPLE/20151229/us-east-1/s3/aws4_request\"},{\"x-amz-date\":\"20151229T000000Z\"}]}")
+    assert((post.fields.get("x-amz-signature") ! "") == "c8517ad1838abef4afbd01fd264e211ae6febdb1adf9dadb4ab95636717b77ed")
+    assert((post.fields.get("key") ! "") == "user/user1/test.txt")
+    assert(s3_doc_signer().sign_post_policy(post.fields.get("policy") ! "", post_time) == "c8517ad1838abef4afbd01fd264e211ae6febdb1adf9dadb4ab95636717b77ed")
+
+    // With session token, starts-with, content-length-range, metadata, custom fields, conditions, and JSON escaping
+    let rich = token_signer().presign_post("my-bucket", "uploads/", 900, TOKEN_TIME, s3.PresignPostOptions {
+        key_starts_with: true
+        content_type_starts_with: "image/"
+        min_content_length: 1
+        max_content_length: 10 * 1024 * 1024
+        metadata: .{ "Author" => "ada \"lovelace\"\nline2" }
+        fields: .{ "success_action_status" => "201" }
+        conditions: .{
+            s3.PostCondition.eq("x-amz-acl", "private")
+            s3.PostCondition.starts_with("Cache-Control", "max-age=")
+        }
+    }) !!
+    assert((rich.fields.get("x-amz-security-token") ! "") == "session-token-123")
+    assert((rich.fields.get("x-amz-meta-author") ! "") == "ada \"lovelace\"\nline2")
+    assert((rich.fields.get("success_action_status") ! "") == "201")
+    assert(rich.policy.contains("[\"starts-with\",\"$key\",\"uploads/\"]"))
+    assert(rich.policy.contains("[\"starts-with\",\"$Content-Type\",\"image/\"]"))
+    assert(rich.policy.contains("[\"content-length-range\",1,10485760]"))
+    assert(rich.policy.contains("ada \\\"lovelace\\\"\\nline2"))
+    assert(rich.policy.contains("{\"x-amz-acl\":\"private\"}"))
+    assert(rich.policy.contains("[\"starts-with\",\"$Cache-Control\",\"max-age=\"]"))
 }

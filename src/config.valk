@@ -1,5 +1,29 @@
 use valk.core
 
+/// Static or temporary AWS credentials returned by a `CredentialsProvider`.
+///
+/// It holds the secret key, so keep it out of logs.
++ class Credentials {
+    /// The access key id; empty sends requests unsigned.
+    + access_key: String ("")
+    /// The secret access key.
+    + secret_key: String ("")
+    /// The token of temporary credentials (STS/IAM role), sent as `x-amz-security-token`.
+    + session_token: String ("")
+    /// Optional Unix timestamp in seconds when these credentials expire.
+    ///
+    /// When non-zero, `Client` caches the credentials and automatically refreshes them
+    /// `Config.credentials_refresh_margin_seconds` before expiry. When 0, the provider is
+    /// consulted on every signing operation (suitable when the provider manages its own cache).
+    + expires_at: uint (0)
+}
+
+/// Supplies fresh credentials on demand for `Client` (for STS, IAM roles, or rotating keys).
++ interface CredentialsProvider {
+    /// Returns the credentials to use for signing requests.
+    + fn credentials() Credentials !Error;
+}
+
 /// The settings of a `Client`.
 ///
 /// For AWS, `region` and the keys are enough. Other S3-compatible services need their
@@ -26,6 +50,11 @@ use valk.core
     + secret_key: String ("")
     /// The token of temporary credentials, such as those of an AWS role.
     + session_token: String ("")
+    /// Optional dynamic credentials provider for automatic credential refresh (e.g. STS/IAM).
+    + credentials_provider: ?CredentialsProvider (null)
+    /// Seconds before `Credentials.expires_at` to proactively refresh credentials from
+    /// `credentials_provider`.
+    + credentials_refresh_margin_seconds: uint (60)
     /// Puts the bucket in the path (`endpoint/bucket/key`) instead of in the host name
     /// (`bucket.endpoint/key`). MinIO and most self-hosted services need it.
     + path_style: bool (false)
@@ -77,9 +106,13 @@ use valk.core
         config.access_key = core.getenv("AWS_ACCESS_KEY_ID") ! ""
         config.secret_key = core.getenv("AWS_SECRET_ACCESS_KEY") ! ""
         config.session_token = core.getenv("AWS_SESSION_TOKEN") ! ""
-        config.region = core.getenv("AWS_REGION") ! (core.getenv("AWS_DEFAULT_REGION") ! "us-east-1")
-        config.endpoint = core.getenv("AWS_ENDPOINT_URL_S3") ! (core.getenv("AWS_ENDPOINT_URL") ! "")
-        let ca = core.getenv("AWS_CA_BUNDLE") ! ""
+        let region = env_nonempty("AWS_REGION")
+        if region.bytes == 0 : region = env_nonempty("AWS_DEFAULT_REGION")
+        config.region = region.bytes > 0 ? region : "us-east-1"
+        let ep = env_nonempty("AWS_ENDPOINT_URL_S3")
+        if ep.bytes == 0 : ep = env_nonempty("AWS_ENDPOINT_URL")
+        config.endpoint = ep
+        let ca = env_nonempty("AWS_CA_BUNDLE")
         if ca.bytes > 0 : config.ca_file = ca
         let path_style = (core.getenv("AWS_S3_USE_PATH_STYLE") ! "").trim().lower()
         if path_style == "true" || path_style == "1" {
@@ -89,4 +122,9 @@ use valk.core
         }
         return config
     }
+}
+
+fn env_nonempty(name: String) String {
+    let v = core.getenv(name) ! ""
+    return v.bytes > 0 ? v : ""
 }
