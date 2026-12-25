@@ -14,7 +14,7 @@ vman install github.com/0xlorenz/valk-s3
 
 ## Quick start
 
-```rust
+```v
 use s3
 
 let client = s3.Client.new(s3.Config {
@@ -40,7 +40,7 @@ client.delete_object("my-bucket", "notes/hello.txt") ! panic(E.message)
 
 Stream uploads, random-access downloads, and listings without buffering whole objects:
 
-```rust
+```v
 let writer = client.open_writer("my-bucket", "archive.tar") ! panic(E.message)
 defer writer.abort() _
 writer.write(chunk) ! panic("write failed")
@@ -80,7 +80,7 @@ client.each_object("my-bucket", fn(obj: s3.ObjectInfo) bool {
 <details>
 <summary><strong>Provider configs, presigned POST, errors & limitations</strong></summary>
 
-```rust
+```v
 // MinIO
 s3.Config { endpoint: "http://127.0.0.1:9000", path_style: true, access_key: "minioadmin", secret_key: "minioadmin" }
 // Cloudflare R2
