@@ -2,7 +2,7 @@
 
 Pure-[Valk](https://valk-lang.dev) client for AWS S3 and S3-compatible object storage — streaming uploads, parallel downloads, multipart transfers, presigned URLs, and SigV4 signing.
 
-**[Example](example/) · [API Reference](docs/api.md) · [Full API](docs/api-full.md)**
+**[API Reference](docs/api.md) · [Full API](docs/api-full.md)**
 
 ## Install
 
